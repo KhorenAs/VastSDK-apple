@@ -140,6 +140,19 @@ extension VASTLifetimeTests {
 
     /// The clock installs the observer that drives everything; if it survives, so
     /// does the block it handed to `AVPlayer`.
+    func testClockRemovesDisplayOutputAfterOffMainTermination() async {
+        let item = AVPlayerItem(url: URL(string: "https://ads.test/v.mp4")!)
+        let clock = VASTPlayerClock(player: AVPlayer(), adItem: item)
+        let ticks = clock.ticks()
+        XCTAssertEqual(item.outputs.count, 1)
+        await Task.detached { clock.stop() }.value
+        for _ in 0..<100 where !item.outputs.isEmpty {
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        XCTAssertTrue(item.outputs.isEmpty)
+        withExtendedLifetime(ticks) {}
+    }
+
     func testClockDeallocatesAfterStop() {
         weak var weakClock: VASTPlayerClock?
 

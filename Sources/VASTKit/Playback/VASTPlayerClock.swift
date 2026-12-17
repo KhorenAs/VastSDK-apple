@@ -39,9 +39,6 @@ public final class VASTPlayerClock: iVASTClock, @unchecked Sendable {
             self.continuation = continuation
             lock.unlock()
 
-            // Observe display-timed output without suppressing the layer.
-            // A stop before observation begins must leave the item untouched.
-            adItem.add(output)
             let observer = player.addPeriodicTimeObserver(
                 forInterval: interval,
                 queue: .main
@@ -57,6 +54,7 @@ public final class VASTPlayerClock: iVASTClock, @unchecked Sendable {
             lock.lock()
             self.observer = observer
             lock.unlock()
+            updateVideoOutput()
 
             continuation.onTermination = { [weak self] _ in
                 self?.stop()
@@ -74,9 +72,31 @@ public final class VASTPlayerClock: iVASTClock, @unchecked Sendable {
 
         if let observer {
             player.removeTimeObserver(observer)
-            adItem.remove(output)
+            updateVideoOutput()
         }
         continuation?.finish()
+    }
+
+    // AVPlayerItem output mutations are main-actor isolated on Swift 6.1.
+    // The session starts on main, but AsyncStream termination can run anywhere.
+    private func updateVideoOutput() {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { reconcileVideoOutput() }
+        } else {
+            Task { @MainActor in self.reconcileVideoOutput() }
+        }
+    }
+
+    @MainActor
+    private func reconcileVideoOutput() {
+        // Recheck when the callback runs so a queued start cannot undo stop().
+        let active = lock.withLock { observer != nil }
+        let attached = adItem.outputs.contains { $0 === output }
+        if active && !attached {
+            adItem.add(output)
+        } else if !active && attached {
+            adItem.remove(output)
+        }
     }
 
     @MainActor
