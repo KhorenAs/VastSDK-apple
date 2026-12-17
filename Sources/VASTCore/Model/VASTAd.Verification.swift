@@ -38,14 +38,13 @@ public extension VASTAd {
             self.notExecutedTrackers = notExecutedTrackers
         }
 
-        /// The resource an Open Measurement integration can actually use.
-        ///
-        /// `nil` means nothing here is executable by an OMID host — an
-        /// `<ExecutableResource>`, or a JavaScript resource for some other
-        /// framework. That distinction is what separates
-        /// `.resourceNotSupported` from `.notExecuted` when reporting.
+        /// First eligible HTTPS script. Keep other resources in the raw metadata.
         public var omidResource: Resource? {
-            resources.first { $0.kind == .javaScript && $0.isOMID }
+            resources.first {
+                $0.kind == .javaScript && $0.isOMID &&
+                $0.url.scheme?.lowercased() == "https" && $0.url.host?.isEmpty == false &&
+                $0.url.user == nil && $0.url.password == nil
+            }
         }
 
         /// One `<JavaScriptResource>` or `<ExecutableResource>`.
@@ -90,17 +89,23 @@ public extension VASTAd {
 
 public extension VASTAd.Verification {
 
-    /// Why a vendor's code did not run, as the values §3.16 defines for the
-    /// `verificationNotExecuted` tracker's `[REASON]` macro.
+    /// Wire values for VAST 4.3 §3.17.4 verificationNotExecuted.
     enum NotExecutedReason: Int, Sendable, Equatable {
-        /// No resource this host could ever execute — executable-only, or a
-        /// JavaScript resource for a framework other than OMID.
-        case resourceNotSupported = 1
-        /// A usable resource that failed to load or timed out. Only whoever
-        /// tried to load it knows this, so the SDK never reports it on its own.
-        case resourceLoadError = 2
-        /// A usable resource that nothing was asked to run — no measurement
-        /// integration is configured.
-        case notExecuted = 3
+        /// Only an explicit publisher decision is a rejection.
+        case rejected = 1
+        /// Older adapters used this name when no integration was available.
+        public static let notExecuted = Self.resourceNotSupported
+        case resourceNotSupported = 2
+        /// Report only an observed loading error or timeout.
+        case resourceLoadError = 3
+    }
+}
+
+extension VASTAd.Verification {
+    package func failureBeacons(reason: NotExecutedReason, adID: String) -> [VASTBeacon] {
+        var sent = Set<URL>()
+        return notExecutedTrackers.filter { sent.insert($0).inserted }.map {
+            VASTBeacon(kind: .verificationNotExecuted(reason), url: $0, adID: adID)
+        }
     }
 }

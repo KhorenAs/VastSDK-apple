@@ -185,10 +185,18 @@ final class VASTAdVerificationsTests: XCTestCase {
         """))
 
         let verification = try XCTUnwrap(ad.adVerifications.first)
-        XCTAssertNil(verification.omidResource, "reason 1, not reason 3")
+        XCTAssertNil(verification.omidResource, "unsupported resource")
         XCTAssertEqual(verification.resources.first?.kind, .executable)
         XCTAssertEqual(verification.resources.first?.type, "binary")
         XCTAssertEqual(verification.notExecutedTrackers.count, 1)
+    }
+
+    func testSelectionSkipsInsecureAndCredentialBearingResources() throws {
+        let resources = try ["http://test.example/script", "https://name@test.example/script", "https://test.example/safe"].map {
+            VASTAd.Verification.Resource(kind: .javaScript, url: try XCTUnwrap(URL(string: $0)), apiFramework: "omid")
+        }
+        let entry = VASTAd.Verification(vendor: "demo", resources: resources)
+        XCTAssertEqual(entry.omidResource, resources.last)
     }
 
     /// A JavaScript resource for someone else's framework is not an OMID resource.
@@ -257,12 +265,12 @@ final class VASTAdVerificationsTests: XCTestCase {
 
     private func beacons(for ad: VASTAd, measurementWillRun: Bool = false) -> [VASTBeacon] {
         var engine = VASTTrackingEngine(ad: ad, measurementWillRun: measurementWillRun)
-        return engine.advance(to: VASTTick(adTime: 0, duration: 30, rate: 1, wallClock: 0))
+        return engine.advance(to: VASTTick(adTime: 0, duration: 30, rate: 1, wallClock: 0, hasRenderedFrame: true))
     }
 
     /// Silence would let the vendor count an unmeasured session as measured.
-    /// Reason 3: there was a usable resource and nothing was asked to run it.
-    func testUsableResourceWithNoMeasurementReportsNotExecuted() throws {
+    /// Reason 2: the adapter needed for this resource is absent.
+    func testMissingAdapterReportsUnsupportedFramework() throws {
         let ad = try ad(inLine(verifications: """
         <AdVerifications>
           <Verification vendor="measure.com">
@@ -278,10 +286,10 @@ final class VASTAdVerificationsTests: XCTestCase {
             if case .verificationNotExecuted = $0.kind { return true } else { return false }
         }
         XCTAssertEqual(reported.count, 1)
-        XCTAssertEqual(reported.first?.kind, .verificationNotExecuted(.notExecuted))
+        XCTAssertEqual(reported.first?.kind, .verificationNotExecuted(.resourceNotSupported))
     }
 
-    /// Reason 1: nothing here could ever have run, measurement or not.
+    /// Reason 2: nothing here could ever have run, measurement or not.
     func testExecutableOnlyResourceReportsResourceNotSupported() throws {
         let ad = try ad(inLine(verifications: """
         <AdVerifications>
@@ -328,7 +336,9 @@ final class VASTAdVerificationsTests: XCTestCase {
             url,
             with: .init(verificationNotExecutedReason: .notExecuted)
         )
-        XCTAssertEqual(expanded.absoluteString, "https://measure.com/ne?r=3")
+        XCTAssertEqual(expanded.absoluteString, "https://measure.com/ne?r=2")
+        let rejected = VASTMacroExpander().expand(url, with: .init(verificationNotExecutedReason: .rejected))
+        XCTAssertEqual(rejected.absoluteString, "https://measure.com/ne?r=1")
     }
 
     /// An unsupplied spec macro reports unknown rather than a guess.
@@ -338,15 +348,14 @@ final class VASTAdVerificationsTests: XCTestCase {
         XCTAssertEqual(expanded.absoluteString, "https://ads.test/e?r=-1")
     }
 
-    /// §6 defines this as the vendors named in the response. Until the response
-    /// was parsed for them it could only be answered "unknown".
+    /// Each vendor key has its own escaping. Commas between keys remain delimiters.
     func testVerificationVendorsMacroListsTheVendors() {
         let url = URL(string: "https://ads.test/t?v=%5BVERIFICATIONVENDORS%5D")!
         let expanded = VASTMacroExpander().expand(
             url,
-            with: .init(verificationVendors: ["one.com-omid", "two.com"])
+            with: .init(verificationVendors: [" one.com-omid ", "two.com", "vendor,a", " "])
         )
-        XCTAssertEqual(expanded.absoluteString, "https://ads.test/t?v=one.com-omid%2Ctwo.com")
+        XCTAssertEqual(expanded.absoluteString, "https://ads.test/t?v=one.com-omid,two.com,vendor%2Ca")
     }
 
     /// Nobody asked for verification, which is not the same as refusing to say.

@@ -14,6 +14,18 @@ final class VASTMacroExpanderTests: XCTestCase {
 
     // MARK: - Replacement
 
+    func testCustomMacrosCannotForgeMeasurementCapabilitiesOrFailures() {
+        let names = ["REASON", "OMIDPARTNER", "VERIFICATIONVENDORS", "APIFRAMEWORKS"]
+        let text = names.map { "[\($0)]" }.joined(separator: "|")
+        let custom = Dictionary(uniqueKeysWithValues: names.map { ($0, "fake") })
+        XCTAssertEqual(expander.expand(text, with: .init(custom: custom)), "-1|-1|-1|-1")
+        let ready = VASTMacroExpander.Context(
+            verificationNotExecutedReason: .resourceLoadError, verificationVendors: ["a", "b"],
+            omidPartner: "Demo/1", custom: custom, executesOMID: true
+        )
+        XCTAssertEqual(expander.expand(text, with: ready), "3|Demo%2F1|a,b|7")
+    }
+
     /// The brackets are part of the macro and go with it.
     func testMacroIsReplacedIncludingItsBrackets() {
         let result = expander.expand(

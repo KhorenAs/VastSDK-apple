@@ -108,14 +108,16 @@ final class VASTPlaybackController {
         Task { _ = try? await asset.load(.isPlayable, .duration) }
     }
 
-    /// Loads a creative and starts it playing.
+    /// Prepares one creative. Playback starts after measurement is attached.
     ///
     /// - Returns: the item the ad plays on, so the caller can build a clock bound
     ///   to it.
     func begin(mediaFile: VASTAd.MediaFile) async throws -> AVPlayerItem {
         guard !isAborted else { throw VASTError.mediaFileTimeout }
+        // An activation or interruption callback can arrive while waiting for
+        // readiness. Keep it from starting the item before its observers exist.
+        wantsPlayback = false
         snapshotHostIfNeeded()
-        wantsPlayback = true
         // A pause belongs to the creative it was made on. This one is about to be
         // asked to play, so a pause left over from the one before — skipped while
         // paused, say — would only leave `resumeIfNeeded()` refusing to restart it
@@ -127,12 +129,8 @@ final class VASTPlaybackController {
         // length of the break would hold every creative's memory with it.
         let asset = warmed.removeValue(forKey: mediaFile.url) ?? AVURLAsset(url: mediaFile.url)
         let item = AVPlayerItem(asset: asset)
+        player.pause()
         player.replaceCurrentItem(with: item)
-        // Ask for playback straight away rather than after readiness: AVPlayer
-        // already defers until the item can play, and requesting it up front
-        // means a slow first buffer shows as buffering instead of as a stall.
-        player.play()
-
         try await waitUntilPlayable(item)
         return item
     }
@@ -275,12 +273,48 @@ final class VASTPlaybackController {
         }
     }
 
+    /// Arm automatic resumption only after the session has registered this
+    /// creative's clock and terminal notifications.
+    func startPlayback() {
+        guard !isAborted else { return }
+        wantsPlayback = true
+        resumeIfNeeded()
+    }
+
     /// Restarts playback if the ad should be running and nothing else stopped it.
     func resumeIfNeeded() {
         guard wantsPlayback, !isAborted, !isSuspendedBySystem, !isPausedByUser,
               player.rate == 0
         else { return }
         player.play()
+    }
+
+    /// Media-time observers can stop delivering ticks during a network stall.
+    /// Sample the actual playhead independently until this creative is over.
+    func watchForStall(
+        timeout: TimeInterval,
+        onStall: @escaping @MainActor () -> Void
+    ) -> Task<Void, Never> {
+        Task { @MainActor [weak self] in
+            let interval = UInt64(min(0.5, timeout) * 1_000_000_000)
+            var lastAdvance = ProcessInfo.processInfo.systemUptime
+            var lastPosition = self?.player.currentTime().seconds ?? 0
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: interval) }
+                catch { return }
+                guard let self, self.wantsPlayback, !self.isAborted else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                let position = self.player.currentTime().seconds
+                if self.isPausedByUser || self.isSuspendedBySystem ||
+                    (position.isFinite && (!lastPosition.isFinite || abs(position - lastPosition) > 0.01)) {
+                    lastAdvance = now
+                    lastPosition = position
+                } else if now - lastAdvance >= timeout {
+                    onStall()
+                    return
+                }
+            }
+        }
     }
 
     /// Holds the ad where it is until `resumeByUser()`.

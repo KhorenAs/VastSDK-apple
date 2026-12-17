@@ -47,9 +47,7 @@ final class VASTPlaybackLoopTests: XCTestCase {
             Self.tick(at: 5, wall: 5),
             Self.tick(at: 10, wall: 10),
             Self.tick(at: 15, wall: 15),
-            // Within one tick of the end, which is what a player reports when a
-            // creative plays out.
-            Self.tick(at: 19.9, wall: 19.9),
+            Self.tick(at: 20, wall: 20),
         ])
         let session = makeSession(clock: clock, transport: transport)
 
@@ -188,7 +186,7 @@ final class VASTPlaybackLoopTests: XCTestCase {
             // Resumed, and the rest of the creative plays out.
             Self.tick(at: 3, wall: 21),
             Self.tick(at: 10, wall: 28),
-            Self.tick(at: 19.9, wall: 37.9),
+            Self.tick(at: 20, wall: 38),
         ]) { index in
             guard let session = probe.session else { return }
             switch index {
@@ -316,7 +314,7 @@ private extension VASTPlaybackLoopTests {
             tick(at: 5, wall: 5),
             tick(at: 10, wall: 10),
             tick(at: 15, wall: 15),
-            tick(at: 19.9, wall: 19.9),
+            tick(at: 20, wall: 20),
         ]
     }
 
@@ -343,7 +341,7 @@ private extension VASTPlaybackLoopTests {
     }
 
     static func tick(at time: TimeInterval, wall: TimeInterval, rate: Float = 1) -> VASTTick {
-        VASTTick(adTime: time, duration: 20, rate: rate, wallClock: wall)
+        VASTTick(adTime: time, duration: 20, rate: rate, wallClock: wall, hasRenderedFrame: true)
     }
 
     static func label(_ beacon: VASTBeacon) -> String {
@@ -354,6 +352,8 @@ private extension VASTPlaybackLoopTests {
         case .clickTracking: "click"
         case .error(let error): "error\(error.rawValue)"
         case .verificationNotExecuted: "notExecuted"
+        case .viewable: "viewable"
+        case .notViewable: "notViewable"
         case .viewUndetermined: "viewUndetermined"
         case .customClick: "customClick"
         }
@@ -475,4 +475,147 @@ private actor RecordingTransport: iVASTBeaconTransport {
     private var beacons: [VASTBeacon] = []
     func fire(_ beacons: [VASTBeacon]) async { self.beacons += beacons }
     func recorded() -> [VASTBeacon] { beacons }
+}
+
+@MainActor
+private final class CancellationRecorder: iVASTAdSessionDelegate {
+    var failures: [VASTError] = []
+    var reported: [VASTBeacon.Kind] = []
+    func session(_ session: VASTAdSession, didFail error: VASTError, for ad: VASTAd?) { failures.append(error) }
+    func session(_ session: VASTAdSession, didReport event: VASTBeacon.Kind, for ad: VASTAd?) { reported.append(event) }
+}
+
+extension VASTPlaybackLoopTests {
+    func testAdapterGetsCompletePlaybackWithoutXMLTrackers() async throws {
+        let adapter = MeasurementObserver()
+        let session = makeSession(clock: ScriptedClock(script: Self.wholeCreative), transport: RecordingTransport())
+        session.measurement = adapter
+        let xml = response().replacingOccurrences(of: "<TrackingEvents>[\\s\\S]*?</TrackingEvents>",
+                                                  with: "", options: .regularExpression)
+        try await session.load(xml: xml)
+        let outcome = await session.play()
+        XCTAssertEqual(outcome, .completed)
+        XCTAssertEqual(adapter.endings, [[.loaded, .impression, .start(duration: 20, volume: 1),
+                                          .firstQuartile, .midpoint, .thirdQuartile, .complete]])
+        XCTAssertNil(session.measurementPlaybackID)
+    }
+
+    func testPreparationCannotResumeUntilTheSessionArmsPlayback() async throws {
+        let player = AVPlayer()
+        let controller = VASTPlaybackController(player: player)
+        defer { controller.abort(); controller.invalidate() }
+        _ = try await controller.begin(mediaFile: .init(url: creative, mimeType: "video/mp4"))
+        controller.resumeIfNeeded() // App reactivation before measurement and end observers.
+        XCTAssertFalse(controller.wantsPlayback)
+        XCTAssertEqual(player.rate, 0)
+        controller.startPlayback()
+        XCTAssertTrue(controller.wantsPlayback)
+        XCTAssertEqual(player.rate, 1)
+    }
+
+    func testStallWatchdogCanFinishWithoutTicksAndIgnoresUserPause() async throws {
+        // An empty player has a stationary playhead and no periodic ticks.
+        let controller = VASTPlaybackController(player: AVPlayer())
+        defer { controller.invalidate() }
+        controller.startPlayback()
+        controller.pauseByUser()
+        var count = 0
+        let monitor = controller.watchForStall(timeout: 0.05) { count += 1 }
+        defer { monitor.cancel() }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(count, 0)
+        controller.resumeByUser()
+        let timedOut = await Self.waitUntil(timeout: 2) { count == 1 }
+        XCTAssertTrue(timedOut)
+        XCTAssertEqual(count, 1)
+    }
+
+    func testAbortingPlaybackStopsTheStallWatchdog() async throws {
+        let controller = VASTPlaybackController(player: AVPlayer())
+        defer { controller.invalidate() }
+        controller.startPlayback()
+        let monitor = controller.watchForStall(timeout: 0.05) { XCTFail("Timeout after abort") }
+        controller.abort()
+        await monitor.value
+    }
+
+    func testExternalPauseInLastHalfSecondCanResume() async throws {
+        let player = AVPlayer(url: creative)
+        let item = try XCTUnwrap(player.currentItem)
+        try await Self.waitUntilReady(item)
+        await Self.seek(player, to: item.duration.seconds - 0.3)
+        let session = makeSession(player: player, clock: ScriptedClock(script: []), transport: RecordingTransport())
+        let controller = VASTPlaybackController(player: player)
+        defer { controller.abort(); controller.invalidate() }
+        let ad = VASTAd(id: "late", linear: .init(duration: item.duration.seconds))
+        session.currentAd = ad
+        session.activeEngine = VASTTrackingEngine(ad: ad)
+        session.activePlayback = controller
+        session.remainingTime = 0.3
+        session.state = .playing
+        controller.startPlayback()
+        player.pause()
+        session.noteExternalPlayback(isPlaying: false)
+        XCTAssertEqual(session.state, .paused)
+        session.resume()
+        XCTAssertEqual(session.state, .playing)
+        XCTAssertEqual(player.rate, 1)
+    }
+
+    func testCancellationAtBeginFinishesOnceAndDoesNotEmitAnImpression() async throws {
+        let observer = MeasurementObserver()
+        let session = makeSession(clock: ScriptedClock(script: Self.wholeCreative), transport: RecordingTransport())
+        session.measurement = observer
+        let recorder = CancellationRecorder()
+        session.delegate = recorder
+        let started = AsyncStream.makeStream(of: Void.self)
+        observer.onBegin = { _ in started.continuation.yield(()) }
+        try await session.load(xml: response())
+        let playback = Task { await session.play() }
+        for await _ in started.stream { break }
+        playback.cancel()
+        _ = await playback.value
+        XCTAssertEqual(observer.contexts.count, 1)
+        XCTAssertEqual(observer.endings.count, 1)
+        XCTAssertFalse(observer.events.contains(.impression))
+        XCTAssertTrue(recorder.failures.isEmpty)
+        XCTAssertTrue(recorder.reported.isEmpty)
+        XCTAssertNil(session.measurementPlaybackID)
+    }
+
+    func testStopDuringPlaybackFinishesOnceWithoutLaterEvents() async throws {
+        let probe = PauseProbe()
+        let adapter = MeasurementObserver()
+        let clock = ScriptedClock(script: Self.wholeCreative) { index in
+            if index == 1 { probe.session?.stop() }
+        }
+        let session = makeSession(clock: clock, transport: RecordingTransport())
+        probe.session = session
+        session.measurement = adapter
+        try await session.load(xml: response())
+        _ = await session.play()
+        session.stop()
+        XCTAssertEqual(adapter.endings, [[.loaded, .impression, .start(duration: 20, volume: 1)]])
+        XCTAssertEqual(adapter.events, adapter.endings.first)
+        XCTAssertNil(session.measurementPlaybackID)
+        XCTAssertEqual(session.state, .idle)
+    }
+
+    func testSkippedCreativeBeforeEndOnlyReportsSkip() async throws {
+        let probe = PauseProbe()
+        let adapter = MeasurementObserver()
+        let ticks = Array(Self.wholeCreative.prefix(4)) + [Self.tick(at: 19.4, wall: 19.4), Self.tick(at: 20, wall: 20)]
+        let clock = ScriptedClock(script: ticks) { index in
+            if index == 5 { try? probe.session?.skip() }
+        }
+        let session = makeSession(clock: clock, transport: RecordingTransport())
+        probe.session = session
+        session.measurement = adapter
+        try await session.load(xml: response().replacingOccurrences(of: "<Linear>", with: "<Linear skipoffset=\"00:00:01\">"))
+        let outcome = await session.play()
+        XCTAssertEqual(outcome, .skipped)
+        XCTAssertEqual(adapter.endings.count, 1)
+        XCTAssertEqual(adapter.endings.first?.last, .skip)
+        XCTAssertFalse(adapter.events.contains(.complete))
+    }
 }

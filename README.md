@@ -12,7 +12,7 @@ for it. What an older tag does not get is whatever the table below marks `❌`,
 VPAID first among them.
 
 ```swift
-.package(url: "https://github.com/KhorenAs/VastSDK-apple.git", from: "1.0.0")
+.package(url: "https://github.com/KhorenAs/VastSDK-apple.git", from: "2.0.0")
 ```
 
 Then depend on `VASTKit` (player and ad UI) or on `VASTCore` alone — parsing,
@@ -24,7 +24,7 @@ Sources/
   VASTKit/    player + UI binding
   Harness/    runnable logic harness: `swift run Harness`
 Examples/     VASTDemo.xcodeproj — SwiftUIDemo · UIKitDemo · AppKitDemo
-Tests/        279 tests
+Tests/        VASTCore and VASTKit suites
 ```
 
 Android and Web get their own repositories rather than empty folders here. The
@@ -86,10 +86,9 @@ not the network accepted them — what is reported is the event, not the deliver
 A response carrying three `<Impression>` URLs is three beacons and one
 impression, so it fires once for that.
 
-It is driven from the same funnel as measurement, for the same reason: a second
-set of call sites would drift from the beacons, and then a host's own analytics
-would disagree with the ad server's. Reporting stays the session's job — this is
-a mirror, not a hook, and nothing is asked of the delegate.
+The delegate mirrors VAST tracking requests. For playback events even when the
+response has no tracking URLs, install an
+[`iVASTAdMeasurement` adapter](Documentation/Measurement.md) before loading the tag.
 
 ### The player's own controls
 
@@ -245,7 +244,7 @@ watched in half the time and every quartile still fires.
 | `<AdVerifications>` parsed and handed over — VAST 3 and 4 shapes | ✅ |
 | `<UniversalAdId>` · `<AdServingId>` · `<Advertiser>` · `<Pricing>` · `<Category>` · `<Expires>` | ✅ |
 | `<CustomClick>`, kept apart from `<ClickTracking>` | ✅ |
-| `<ViewableImpression>` | ✅ parsed — and `<ViewUndetermined>` is what this player can honestly send |
+| `<ViewableImpression>` | ✅ one host-reported outcome per impression with an undetermined fallback |
 | `<Icon>` (AdChoices) | ✅ parsed into `ad.icons` — ❌ not drawn; see below |
 | Undelivered beacons kept and retried, across launches — rationed, so a tracker that never answers cannot flood the app | ✅ |
 | The host's own transport controls held linear for the break, and given back | ✅ |
@@ -274,38 +273,26 @@ the skip control. Under `.unsupported`, a skippable ad is refused with VAST erro
 200 rather than played without one, because §2.3 forbids exactly that. The
 default is `.sdk`, so a host that configures nothing is compliant.
 
-**Verification is described, not executed.** `<AdVerifications>` is parsed —
-including the VAST 3 shape, where vendors shipped it inside
-`<Extension type="AdVerifications">` — and normalised into `ad.adVerifications`,
-so a host cannot tell which version answered. Running that code means the IAB
-Open Measurement SDK, which is licensed separately and stays outside this
-package. `iVASTAdMeasurement` is the seam:
+**Measurement follows playback.** Install an adapter before `load` so tag
+requests and wrapper hops can include its real capabilities. Register the
+video-bearing view separately from the controls overlay.
 
 ```swift
-session.measurement = MyOpenMeasurementAdapter()
+session.measurement = adapter
+session.setMeasurementView(playerView, playerLayer: playerLayer)
 ```
 
-With nothing set, every vendor that asked is sent `verificationNotExecuted` —
-reason 1 where no OMID resource exists, reason 3 where one does and nothing ran
-it. With an adapter set the SDK goes quiet, drives the adapter from the same
-beacons the ad server receives, and takes `resourceLoadError` back through
-`reportVerificationNotExecuted(_:reason:)`, which only the loader can know.
+Each ad has a unique playback ID. Ready adapters receive a single stream of
+playback events, including impressions at the first video frame, regardless of
+the number of tracking URLs. VASTKit sends the trackers and accepts independent
+verification and viewability results. An unsupported verification gets VAST
+reason 2. An impression with no viewability decision gets `ViewUndetermined`.
 
-`<ViewableImpression>` follows from the same rule. §3.6 offers three outcomes —
-viewable, not viewable, undetermined — and a player with no viewability
-measurement can honestly claim exactly one of them, so with nothing set the SDK
-sends `<ViewUndetermined>`. Saying nothing at all is the tempting option and the
-wrong one: an unmeasured impression left silent is counted as measured by whoever
-asked. Note the other edge of that: **setting `measurement` makes the SDK go
-quiet about viewability too**, on the assumption that your adapter is measuring
-it. An adapter that does not leaves the vendor hearing nothing — neither a
-measurement nor an admission that there was none.
-
-What this costs in practice is narrow and worth stating plainly. Serving your own
-inventory is unaffected. What you cannot do is satisfy a buyer whose contract
-requires third-party accredited measurement, because the independence is the
-product, not the number. That needs the OM SDK licence, and nothing in this
-package substitutes for it.
+The host supplies any licensed verification runtime. See the
+[measurement integration and migration guide](Documentation/Measurement.md)
+and [local mock](Examples/Measurement/MockMeasurementAdapter.swift).
+When upgrading, add `.viewable` and `.notViewable` to exhaustive switches on
+`VASTBeacon.Kind` and pass `hasRenderedFrame` from custom clocks.
 
 `<Icon>` is the same shape of decision, one step further along: it is parsed into
 `ad.icons` — program, position, offset, resource, click-through — and not drawn.
@@ -373,8 +360,8 @@ Each of these is a bug that was found and is now pinned by a test.
   remote's select is raised by hand, and silently does nothing on iOS.
 - **A fraction of the running time is the wrong thing to cut.** Ending the ad at
   97% of its duration lost nearly a second of a thirty-second creative and a third
-  of that from a ten-second one. The gap that matters is one tick, so the margin is
-  in seconds.
+  of that from a ten-second one. Completion requires full coverage or an
+  end-of-item signal within the last sampling margin.
 - **Rebuilding a value type drops what you forget to copy.** The Wrapper chain
   reconstructs the ad on its way out; every field added to `VASTAd` and not added
   there disappears for any response that came through a Wrapper — which is most of
@@ -384,7 +371,7 @@ Each of these is a bug that was found and is now pinned by a test.
 
 ```bash
 swift build                 # VASTCore + VASTKit
-swift test                  # 279 tests
+swift test                  # full test suite
 swift run Harness           # tracking engine + parser against fixtures
 ```
 
@@ -436,6 +423,17 @@ has been pushed — the edit is what keeps a wrong version from shipping.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## 2.0.0 measurement and playback
+
+- Observe each playback event once per transition, even for a tag with no tracking URLs.
+- Bind a video view and individual controls, report a viewability outcome and return per-verification results using the current ad context.
+- Wait for frame evidence before counting a video impression. A skip or stall near the end cannot earn completion.
+
+Before updating, review the [migration guide](Documentation/Measurement.md).
+Custom clocks supply frame evidence. Exhaustive switches over beacon kinds and
+verification reasons need the new cases. The package includes a local example
+adapter. The integrator supplies any external measurement service.
 
 ## 1.8.4: stalls, pauses and beacon retries
 

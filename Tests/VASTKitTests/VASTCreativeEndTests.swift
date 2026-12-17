@@ -68,10 +68,8 @@ final class VASTCreativeEndTests: XCTestCase {
         XCTAssertEqual(recorder.events, ["failed a 402", "finished a failed 402"])
     }
 
-    /// The last frames of a creative already watched through are its end. The
-    /// host used to hear "failed 402" and then "finished completed" for the
-    /// same ad.
-    func testAStallAfterTheCreativeWasWatchedThroughIsItsEnd() async throws {
+    /// Reaching 97% before a stall does not prove the creative ended.
+    func testLateStallReportsFailureWithoutCompletion() async throws {
         let recorder = EndRecorder()
         let clock = PodClock([[
             Self.tick(0, wall: 0), Self.tick(5, wall: 5), Self.tick(10, wall: 10), Self.tick(15, wall: 15),
@@ -83,8 +81,8 @@ final class VASTCreativeEndTests: XCTestCase {
         try await session.load(tag: Self.tag)
         let outcome = await session.play()
 
-        XCTAssertEqual(outcome, .completed)
-        XCTAssertEqual(recorder.events, ["finished a completed"])
+        XCTAssertEqual(outcome, .failed(.mediaFileTimeout))
+        XCTAssertEqual(recorder.events, ["failed a 402", "finished a failed 402"])
     }
 
     // MARK: - A pause and the next creative
@@ -223,7 +221,7 @@ final class VASTCreativeEndTests: XCTestCase {
     }
 
     private static func tick(_ time: TimeInterval, wall: TimeInterval) -> VASTTick {
-        VASTTick(adTime: time, duration: 20, rate: 1, wallClock: wall)
+        VASTTick(adTime: time, duration: 20, rate: 1, wallClock: wall, hasRenderedFrame: true)
     }
 
     /// Silent PCM, which AVFoundation plays with no encoder involved — as in

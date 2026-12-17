@@ -49,6 +49,8 @@ func label(_ beacon: VASTBeacon) -> String {
     case .clickTracking: "clickTracking"
     case .error(let error): "error \(error.rawValue)"
     case .verificationNotExecuted(let reason): "verificationNotExecuted \(reason.rawValue)"
+    case .viewable: "viewable"
+    case .notViewable: "notViewable"
     case .viewUndetermined: "viewUndetermined"
     case .customClick: "customClick"
     }
@@ -61,7 +63,7 @@ func run(_ name: String, ticks: [(time: TimeInterval, wall: TimeInterval)]) -> [
     var fired: [String] = []
     for tick in ticks {
         let beacons = engine.advance(to: VASTTick(
-            adTime: tick.time, duration: 30, rate: 1, wallClock: tick.wall
+            adTime: tick.time, duration: 30, rate: 1, wallClock: tick.wall, hasRenderedFrame: true
         ))
         fired += beacons.map(label)
     }
@@ -193,7 +195,7 @@ if let tag = ProcessInfo.processInfo.environment["VAST_TAG"].flatMap(URL.init(st
             let total = max(ad.linear.duration, 1)
             for step in stride(from: 0.0, through: total, by: 1.0) {
                 fired += engine.advance(to: VASTTick(
-                    adTime: step, duration: total, rate: 1, wallClock: step
+                    adTime: step, duration: total, rate: 1, wallClock: step, hasRenderedFrame: true
                 )).map(label)
             }
             print("     would fire: \(fired.joined(separator: ", "))")

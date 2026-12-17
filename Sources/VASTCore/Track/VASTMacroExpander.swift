@@ -42,9 +42,7 @@ public struct VASTMacroExpander: Sendable {
         public var isMuted: Bool?
         public var isFullscreen: Bool?
         public var appBundle: String?
-        /// Vendors named in the ad's `<AdVerifications>`. Reported as unknown
-        /// while empty, which is the difference between "nobody asked" and
-        /// "somebody asked and we are not saying".
+        /// Vendor keys supported by the ready measurement adapter.
         public var verificationVendors: [String]
         /// The OMID partner name and version, when a measurement integration is
         /// present to have one.
@@ -132,6 +130,19 @@ public struct VASTMacroExpander: Sendable {
 
     public init() {}
 
+    /// Tag URLs may be signed. Leave every byte outside the three request
+    /// tokens alone, including escape case, vendor tokens and query ordering.
+    package func expandMeasurementRequest(_ url: URL, with context: Context) -> URL {
+        var text = url.absoluteString
+        for name in ["OMIDPARTNER", "VERIFICATIONVENDORS", "APIFRAMEWORKS"] {
+            guard text.contains(name), let value = replacement(for: name, context: context) else { continue }
+            for token in ["[\(name)]", "%5B\(name)%5D", "%5b\(name)%5D", "%5B\(name)%5d", "%5b\(name)%5d"] {
+                text = text.replacingOccurrences(of: token, with: value)
+            }
+        }
+        return text == url.absoluteString ? url : URL(string: text) ?? url
+    }
+
     public func expand(_ url: URL, with context: Context) -> URL {
         var expanded = expand(url.absoluteString, with: context)
 
@@ -200,7 +211,8 @@ public struct VASTMacroExpander: Sendable {
 
     /// `nil` means "leave the macro alone" — it is not one the spec defines.
     private func replacement(for name: String, context: Context) -> String? {
-        if let value = context.custom[name] {
+        if let value = context.custom[name],
+           !["REASON", "OMIDPARTNER", "VERIFICATIONVENDORS", "APIFRAMEWORKS"].contains(name) {
             return Self.encode(value)
         }
 
@@ -212,8 +224,11 @@ public struct VASTMacroExpander: Sendable {
             return context.verificationNotExecutedReason.map { String($0.rawValue) } ?? Self.unknownValue
 
         case "VERIFICATIONVENDORS":
-            guard !context.verificationVendors.isEmpty else { return Self.unknownValue }
-            return Self.encode(context.verificationVendors.joined(separator: ","))
+            let keys = context.verificationVendors.map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.filter { !$0.isEmpty }
+            guard !keys.isEmpty else { return Self.unknownValue }
+            return keys.map(Self.encode).joined(separator: ",")
 
         case "OMIDPARTNER":
             return context.omidPartner.map(Self.encode) ?? Self.unknownValue

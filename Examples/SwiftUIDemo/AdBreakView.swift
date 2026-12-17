@@ -89,7 +89,7 @@ struct PlayerView: View {
             header
 
             ZStack {
-                PlayerLayerView(player: screen.player) { layer in
+                PlayerLayerView(player: screen.player, session: screen.session) { layer in
                     screen.adoptPlayerLayer(layer)
                 }
                 .aspectRatio(16 / 9, contentMode: .fit)

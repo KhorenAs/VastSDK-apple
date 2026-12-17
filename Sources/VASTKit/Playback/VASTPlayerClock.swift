@@ -17,6 +17,9 @@ public final class VASTPlayerClock: iVASTClock, @unchecked Sendable {
     private let player: AVPlayer
     private let adItem: AVPlayerItem
     private let interval: CMTime
+    private let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+    @MainActor var presentationLayer: (() -> AVPlayerLayer?)?
+    @MainActor private var renderedFrame = false
 
     private let lock = NSLock()
     private var observer: Any?
@@ -36,6 +39,9 @@ public final class VASTPlayerClock: iVASTClock, @unchecked Sendable {
             self.continuation = continuation
             lock.unlock()
 
+            // Observe display-timed output without suppressing the layer.
+            // A stop before observation begins must leave the item untouched.
+            adItem.add(output)
             let observer = player.addPeriodicTimeObserver(
                 forInterval: interval,
                 queue: .main
@@ -44,7 +50,7 @@ public final class VASTPlayerClock: iVASTClock, @unchecked Sendable {
                 // The observer is registered on the main queue, where AVPlayer
                 // playback state is isolated on iOS and tvOS.
                 MainActor.assumeIsolated {
-                    continuation.yield(self.tick(at: time))
+                    _ = continuation.yield(self.tick(at: time))
                 }
             }
 
@@ -66,7 +72,10 @@ public final class VASTPlayerClock: iVASTClock, @unchecked Sendable {
         self.continuation = nil
         lock.unlock()
 
-        if let observer { player.removeTimeObserver(observer) }
+        if let observer {
+            player.removeTimeObserver(observer)
+            adItem.remove(output)
+        }
         continuation?.finish()
     }
 
@@ -74,6 +83,14 @@ public final class VASTPlayerClock: iVASTClock, @unchecked Sendable {
     private func tick(at time: CMTime) -> VASTTick {
         let current = player.currentItem
         let duration = adItem.duration
+        if !renderedFrame, current === adItem, player.timeControlStatus == .playing,
+           time.isNumeric, time.seconds >= 0 {
+            if let layer = presentationLayer?() {
+                renderedFrame = layer.player === player && layer.isReadyForDisplay
+            } else {
+                renderedFrame = output.hasNewPixelBuffer(forItemTime: time)
+            }
+        }
         return VASTTick(
             adTime: time.seconds.isFinite ? time.seconds : 0,
             duration: duration.isNumeric ? duration.seconds : nil,
@@ -82,7 +99,10 @@ public final class VASTPlayerClock: iVASTClock, @unchecked Sendable {
             // for playback progress.
             wallClock: ProcessInfo.processInfo.systemUptime,
             itemIsOurs: current === adItem,
-            isMuted: player.isMuted
+            isMuted: player.isMuted,
+            hasRenderedFrame: renderedFrame,
+            isBuffering: player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+            volume: player.volume
         )
     }
 }

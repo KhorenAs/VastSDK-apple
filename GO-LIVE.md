@@ -49,15 +49,16 @@ when it is empty, which is honest and also often unbiddable.
 
 **6. ~~VAST 4 required and monetisation elements were not parsed.~~**
 `AdServingId`, `UniversalAdId`, `ViewableImpression`, `Icon`, `CustomClick`,
-`Advertiser`, `Pricing`, `Category` and `Expires` all reach the host now. With no
-viewability measurement the engine reports `<ViewUndetermined>`, which is the one
-outcome of the three this player can honestly claim.
+`Advertiser`, `Pricing`, `Category` and `Expires` all reach the host now. After an
+impression the session uses the host's final viewability result and falls back
+to `<ViewUndetermined>` if none arrives.
 
-**7. No Open Measurement adapter.** `iVASTAdMeasurement` is the right seam and it
-is deliberately empty, so every vendor currently hears `verificationNotExecuted`.
-That is the honest answer and it is also incompatible with selling against a
-viewability contract. The longest lead time on this list, and the only item here
-that is not a programming problem: it needs the IAB OM SDK licence first.
+**7. Supply a licensed measurement provider where required.** The
+[measurement integration](Documentation/Measurement.md) supports a host-owned
+adapter, real video views and controls, verification outcomes and viewability.
+The example observer runs locally. Only a ready adapter with a real partner can
+advertise OMID. Test provider behavior, permissions and teardown on each
+supported platform before making measurement claims.
 
 ## Important, not blocking
 

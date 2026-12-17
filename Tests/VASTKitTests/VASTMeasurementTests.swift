@@ -14,14 +14,19 @@ import AVFoundation
 final class VASTMeasurementTests: XCTestCase {
 
     private final class MeasurementSpy: iVASTAdMeasurement {
+        var isReady = true
+        var omidPartner: String? { "Example/1.0" }
+        var supportedVerificationVendors: [String] { ["measure.com"] }
         var begins = 0
         var finishes = 0
         var events: [VASTMeasurementEvent] = []
         var context: VASTMeasurementContext?
+        var didBegin: (() -> Void)?
 
         func begin(_ context: VASTMeasurementContext) {
             begins += 1
             self.context = context
+            didBegin?()
         }
         func record(_ event: VASTMeasurementEvent) { events.append(event) }
         func finish() { finishes += 1 }
@@ -69,16 +74,16 @@ final class VASTMeasurementTests: XCTestCase {
     /// decision lands, and the session is what tells it.
     func testVendorIsToldNothingRanItsCode() {
         var engine = VASTTrackingEngine(ad: ad(verificationTracker: "https://measure.com/ne"), measurementWillRun: false)
-        let beacons = engine.advance(to: VASTTick(adTime: 0, duration: 30, rate: 1, wallClock: 0))
+        let beacons = engine.advance(to: VASTTick(adTime: 0, duration: 30, rate: 1, wallClock: 0, hasRenderedFrame: true))
 
-        XCTAssertTrue(beacons.contains { $0.kind == .verificationNotExecuted(.notExecuted) })
+        XCTAssertTrue(beacons.contains { $0.kind == .verificationNotExecuted(.resourceNotSupported) })
     }
 
     /// With something measuring, the SDK goes quiet: reporting "not executed"
     /// alongside real measurement data would contradict it.
     func testNothingIsReportedWhenMeasurementIsConfigured() {
         var engine = VASTTrackingEngine(ad: ad(verificationTracker: "https://measure.com/ne"), measurementWillRun: true)
-        let beacons = engine.advance(to: VASTTick(adTime: 0, duration: 30, rate: 1, wallClock: 0))
+        let beacons = engine.advance(to: VASTTick(adTime: 0, duration: 30, rate: 1, wallClock: 0, hasRenderedFrame: true))
 
         XCTAssertFalse(beacons.contains { if case .verificationNotExecuted = $0.kind { return true } else { return false } })
         XCTAssertTrue(beacons.contains { $0.kind == .impression }, "the ad still runs and is still tracked")
@@ -86,27 +91,21 @@ final class VASTMeasurementTests: XCTestCase {
 
     // MARK: - Event stream
 
-    /// Driven from the beacons, so a vendor observes the same order the ad server
-    /// is told about — and two `<Impression>` elements are still one impression.
-    func testEventsFollowTheBeaconsAndCollapseDuplicates() {
+    func testLegacyObserverGetsSemanticEventsWithoutReplayingBeacons() {
         let session = VASTAdSession(player: AVPlayer())
         let spy = MeasurementSpy()
         session.measurement = spy
-
-        let ad = ad()
-        session.send([
-            VASTBeacon(kind: .impression, url: ad.impressions[0], adID: ad.id),
-            VASTBeacon(kind: .impression, url: ad.impressions[1], adID: ad.id),
-            VASTBeacon(kind: .tracking(.start), url: URL(string: "https://ads.test/start")!, adID: ad.id),
-            VASTBeacon(kind: .tracking(.firstQuartile), url: URL(string: "https://ads.test/q1")!, adID: ad.id),
-            VASTBeacon(kind: .clickTracking, url: URL(string: "https://ads.test/click")!, adID: ad.id),
-        ])
-
+        let run = VASTMeasurementRun(session: session, ad: ad())
+        session.measurementRun = run
+        run.begin(surface: session.measurementSurface)
+        var engine = VASTTrackingEngine(ad: ad())
+        let beacons = engine.advance(to: .init(adTime: 0, duration: 30, rate: 1, wallClock: 0, hasRenderedFrame: true))
+        session.publish(engine, beacons: beacons)
+        session.send(beacons)
+        run.record(.firstQuartile)
+        run.record(.clickThrough)
         XCTAssertEqual(spy.events, [
-            .impression,
-            .start(duration: 0, isMuted: false),
-            .quartile(.firstQuartile),
-            .clicked,
+            .impression, .start(duration: 30, isMuted: false), .quartile(.firstQuartile), .clicked
         ])
     }
 
@@ -128,7 +127,7 @@ final class VASTMeasurementTests: XCTestCase {
         XCTAssertTrue(spy.events.isEmpty)
     }
 
-    // MARK: - Reason 2
+    // MARK: - Reason 3
 
     /// `resourceLoadError` can only come from whoever tried to load the resource,
     /// which is never the SDK. This is the way back in.
@@ -143,16 +142,21 @@ final class VASTMeasurementTests: XCTestCase {
             resources: [.init(kind: .javaScript, url: URL(string: "https://measure.com/v.js")!, apiFramework: "omid")],
             notExecutedTrackers: [URL(string: "https://measure.com/ne?r=%5BREASON%5D")!]
         )
-        session.currentAd = ad()
-
-        session.reportVerificationNotExecuted(verification)
+        let adapter = MeasurementSpy()
+        adapter.didBegin = { [weak session] in session?.reportVerificationNotExecuted(verification) }
+        session.measurement = adapter
+        let creative = ad(verificationTracker: verification.notExecutedTrackers.first!.absoluteString)
+        let run = VASTMeasurementRun(session: session, ad: creative)
+        session.measurementRun = run
+        run.begin(surface: session.measurementSurface)
+        run.record(.impression)
 
         // Beacons are dispatched and forgotten, so give the detached task a turn.
         try? await Task.sleep(nanoseconds: 200_000_000)
         let fired = await transport.recorded()
         XCTAssertEqual(fired.count, 1)
         XCTAssertEqual(fired.first?.kind, .verificationNotExecuted(.resourceLoadError))
-        XCTAssertEqual(fired.first?.url.absoluteString, "https://measure.com/ne?r=2", "[REASON] carries the code")
+        XCTAssertEqual(fired.first?.url.absoluteString, "https://measure.com/ne?r=3", "[REASON] carries the code")
     }
 
     /// Nothing to report against with no ad on screen.

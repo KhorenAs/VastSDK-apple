@@ -157,6 +157,10 @@ final class AdBreakViewController: UIViewController {
         playerView.addSubview(hostSkip)
         playerView.bringSubviewToFront(hostSkip)
         hostSkip.translatesAutoresizingMaskIntoConstraints = false
+        screen.session.setMeasurementView(
+            playerView, playerLayer: playerView.playerLayer,
+            obstructions: [.init(view: hostSkip, purpose: .videoControls, reason: "Skip ad")]
+        )
 
         buildTransport()
 

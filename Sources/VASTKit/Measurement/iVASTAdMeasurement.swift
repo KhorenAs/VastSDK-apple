@@ -1,71 +1,131 @@
-//
-//  iVASTAdMeasurement.swift
-//  VASTSDK
-//
-
 import Foundation
 import VASTCore
 
-/// Where third-party measurement plugs in.
-///
-/// The SDK parses `<AdVerifications>` and never executes it: running a vendor's
-/// code means the IAB Open Measurement SDK, which is licensed separately, ships
-/// as a namespaced binary, and brings a WebView with it. None of that belongs in
-/// a package whose core cannot even import AVFoundation — so this protocol is the
-/// seam, and an implementation lives outside.
-///
-/// Supplying one changes what the SDK reports. With no measurement configured,
-/// every vendor is told `verificationNotExecuted`, because that is the truth.
-/// With one configured the SDK goes quiet and the implementation owns the
-/// reporting, including telling the session when a resource failed to load —
-/// `resourceLoadError` can only be known by whoever tried.
+/// One host-owned adapter. The player provides observations and sends VAST
+/// trackers. Verification resources are executed only by the external adapter.
 @MainActor
 public protocol iVASTAdMeasurement: AnyObject {
-
-    /// One ad is about to be shown. Called before the impression.
     func begin(_ context: VASTMeasurementContext)
-
-    /// Playback reached something a measurement vendor cares about.
     func record(_ event: VASTMeasurementEvent)
-
-    /// The ad is over, by any route. Called exactly once per `begin`.
     func finish()
 
-    /// The OMID partner name and version, as the vendor's script sees it, for the
-    /// `[OMIDPARTNER]` macro. Defaults to `nil`, which reports it as unknown —
-    /// honest for an integration that is not OMID.
+    /// Re-evaluated before each tag request and ad. An observer can collect
+    /// semantic events without claiming that it executes OMID resources.
+    var isReady: Bool { get }
     var omidPartner: String? { get }
+    var supportedVerificationVendors: [String] { get }
+
+    /// Called once per transition even if the response contains no corresponding URL.
+    /// Default implementation translates to the original record(_:) API.
+    func recordPlayback(_ event: VASTPlaybackEvent)
+    func updateSurface(_ surface: VASTMeasurementSurface)
 }
 
 public extension iVASTAdMeasurement {
+    // Legacy event-only observers can still receive playback transitions.
+    // A declared OM partner must opt in to readiness explicitly.
+    var isReady: Bool { omidPartner == nil }
     var omidPartner: String? { nil }
-}
+    var supportedVerificationVendors: [String] { [] }
+    func updateSurface(_ surface: VASTMeasurementSurface) {}
+    func record(_ event: VASTMeasurementEvent) {}
 
-/// What an implementation needs to open a measurement session.
-@MainActor
-public struct VASTMeasurementContext {
-
-    public let ad: VASTAd
-    /// Convenience for `ad.adVerifications`, which is what this exists for.
-    public var verifications: [VASTAd.Verification] { ad.adVerifications }
-    /// The view the creative is being shown in, when the SDK knows it — the
-    /// container from `attach(to:)`. A SwiftUI host owns its own player view, so
-    /// this is `nil` there until the host says otherwise.
-    public let adView: PlatformView?
-
-    public init(ad: VASTAd, adView: PlatformView?) {
-        self.ad = ad
-        self.adView = adView
+    func recordPlayback(_ event: VASTPlaybackEvent) {
+        switch event {
+        case .impression: record(.impression)
+        case let .start(duration, volume): record(.start(duration: duration, isMuted: volume == 0))
+        case .firstQuartile: record(.quartile(.firstQuartile))
+        case .midpoint: record(.quartile(.midpoint))
+        case .thirdQuartile: record(.quartile(.thirdQuartile))
+        case .complete: record(.quartile(.complete))
+        case .progress(let offset): record(.progress(offset))
+        case .pause: record(.pause)
+        case .resume: record(.resume)
+        case .skip: record(.skipped)
+        case .clickThrough: record(.clicked)
+        case .error(let error): record(.failed(error))
+        case .loaded, .bufferStart, .bufferFinish, .volumeChange, .playerStateChange: break
+        }
     }
 }
 
-/// Modelled as one value type rather than a method per event so that the
-/// *sequence* can be asserted in a test. Measurement integrations fail on order
-/// far more often than on any single call.
+/// The result of the host's independent viewability measurement.
+public enum VASTViewability: Sendable, Equatable {
+    case viewable, notViewable, undetermined
+}
+
+public enum VASTVerificationResult: Sendable, Equatable {
+    case executed
+    case failed(VASTAd.Verification.NotExecutedReason)
+}
+
+/// The host explicitly identifies individual controls. An overlay covering
+/// the whole video is never implicitly classified as a friendly obstruction.
+@MainActor
+public struct VASTMeasurementObstruction {
+    public enum Purpose: Sendable { case videoControls, closeAd, notVisible, other }
+    public private(set) weak var view: PlatformView?
+    public let purpose: Purpose
+    public let reason: String?
+
+    public init(view: PlatformView, purpose: Purpose, reason: String? = nil) {
+        self.view = view
+        self.purpose = purpose
+        self.reason = reason
+    }
+}
+
+@MainActor
+public struct VASTMeasurementSurface {
+    public internal(set) weak var videoView: PlatformView?
+    public internal(set) weak var controlsOverlay: PlatformView?
+    public internal(set) var obstructions: [VASTMeasurementObstruction] = []
+    public internal(set) var playerState: VASTPlayerState = .normal
+}
+
+/// Callbacks are bound to one playback instance, even in a pod with repeated ad IDs.
+@MainActor
+public struct VASTMeasurementContext {
+    public let playbackID: UUID
+    public let ad: VASTAd
+    public var verifications: [VASTAd.Verification] { ad.adVerifications }
+    public let surface: VASTMeasurementSurface
+    public var adView: PlatformView? { surface.videoView }
+
+    /// One selected JavaScript resource per eligible Verification, indexed in
+    /// the merged adVerifications array. Identical vendor strings can repeat.
+    public let selectedResources: [Int: VASTAd.Verification.Resource]
+    private weak var run: VASTMeasurementRun?
+
+    public init(ad: VASTAd, adView: PlatformView?) {
+        playbackID = UUID()
+        self.ad = ad
+        self.surface = VASTMeasurementSurface(videoView: adView)
+        selectedResources = [:]
+    }
+
+    init(run: VASTMeasurementRun, surface: VASTMeasurementSurface) {
+        playbackID = run.id
+        ad = run.ad
+        self.surface = surface
+        selectedResources = run.resources
+        self.run = run
+    }
+
+    public func reportVerification(at index: Int, result: VASTVerificationResult) {
+        run?.reportVerification(at: index, result: result)
+    }
+
+    public func reportViewability(_ result: VASTViewability) {
+        guard let run, run.adapter?.isReady == true else { return }
+        run.reportViewability(result)
+    }
+}
+
+/// Original event vocabulary, retained for existing adapters.
 public enum VASTMeasurementEvent: Sendable, Equatable {
     case impression
     case start(duration: TimeInterval, isMuted: Bool)
-    /// `firstQuartile`, `midpoint`, `thirdQuartile` or `complete`.
     case quartile(VASTAd.TrackingEvent)
     case progress(TimeInterval)
     case pause

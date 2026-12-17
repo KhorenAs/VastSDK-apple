@@ -124,25 +124,31 @@ public final class VASTAdSession: ObservableObject {
 
     public weak var delegate: (any iVASTAdSessionDelegate)?
 
-    /// Third-party measurement, if anything is going to execute the ad's
-    /// `<AdVerifications>`. Set it before `play()`.
-    ///
-    /// Held strongly, unlike `delegate`: a measurement integration is usually
-    /// created for the session and holds the vendor session state, and a weak
-    /// reference there fails by silently measuring nothing — the one failure a
-    /// measurement layer must not have.
-    ///
-    /// Leaving this `nil` is not a gap: the SDK then reports
-    /// `verificationNotExecuted` to every vendor that asked, which is the honest
-    /// answer and the whole reason the field is optional.
+    /// Install before load for tag macros. The adapter is captured per ad
+    /// and receives one finish even when playback is cancelled.
     public var measurement: (any iVASTAdMeasurement)?
+
+    /// Disable before load if policy forbids measurement. Revocation closes
+    /// the current observer without sending a fallback viewability result.
+    /// Re-enabling takes effect on the next creative.
+    public var measurementReportingEnabled = true {
+        didSet {
+            if !measurementReportingEnabled { measurementRun?.disableReporting() }
+        }
+    }
+
+    var measurementRun: VASTMeasurementRun?
+    weak var videoView: PlatformView?
+    weak var videoLayer: AVPlayerLayer?
+    var measurementObstructions: [VASTMeasurementObstruction] = []
+    var measurementPlayerState: VASTPlayerState = .normal
 
     let player: AVPlayer
     /// Read by the ad surface, which has to know who owns the skip control and
     /// whether the creative is clickable.
     public let configuration: any iConfiguration
     let transport: any iVASTBeaconTransport
-    private let resolver: VASTTagResolver
+    let resourceLoader: any iVASTResourceLoader
 
     var scheduler: VASTPodScheduler?
     /// The engine for the ad on screen. Held here because `skip()` arrives from
@@ -199,9 +205,7 @@ public final class VASTAdSession: ObservableObject {
     /// handle here closes a cycle that keeps the session, its `AVPlayer` and the
     /// decoded creative alive for the rest of the process. All this reference is
     /// for is being able to remove the view again.
-    /// The surface pinned by `attach(to:)`, when the host took that route.
-    /// Measurement needs a view to measure, and this is the only one the SDK is
-    /// ever handed.
+    /// This is the controls overlay. The host registers the video separately.
     weak var attachedSurface: VASTAdSurfaceView?
 
     /// What is known about the ad surface being on screen. Reported by the
@@ -218,20 +222,15 @@ public final class VASTAdSession: ObservableObject {
         surfacePresence.update(size: size)
     }
 
-    /// Reports a vendor's resource as having failed to load.
-    ///
-    /// Only the measurement layer can know this — the SDK never fetches a
-    /// verification resource — so `resourceLoadError` reaches the vendor through
-    /// here or not at all. Firing it is additive: the SDK stayed silent about
-    /// this ad precisely because measurement was configured.
+    /// Legacy callback for synchronous integrations. Async implementations
+    /// must use context.reportVerification(at:result:) to bind the ad and index.
     public func reportVerificationNotExecuted(
         _ verification: VASTAd.Verification,
         reason: VASTAd.Verification.NotExecutedReason = .resourceLoadError
     ) {
-        guard let ad = currentAd else { return }
-        send(verification.notExecutedTrackers.map {
-            VASTBeacon(kind: .verificationNotExecuted(reason), url: $0, adID: ad.id)
-        })
+        guard let run = measurementRun, run.isCallingAdapter,
+              let index = run.ad.adVerifications.firstIndex(of: verification) else { return }
+        run.reportVerification(at: index, result: .failed(reason))
     }
 
     /// Each ad in a pod gets its own control, and its own chance to be wrong.
@@ -309,6 +308,7 @@ public final class VASTAdSession: ObservableObject {
     func notePictureInPicture(isActive: Bool) -> PictureInPicturePolicy.Reaction {
         if isInPictureInPicture != isActive {
             isInPictureInPicture = isActive
+            refreshMeasurementSurface()
             delegate?.session(self, pictureInPictureDidChange: isActive)
         }
 
@@ -363,11 +363,7 @@ public final class VASTAdSession: ObservableObject {
         self.player = player
         self.configuration = configuration
         self.transport = configuration.transport ?? VASTURLSessionTransport()
-        self.resolver = VASTTagResolver(
-            loader: configuration.loader ?? VASTURLSessionLoader(),
-            maxDepth: configuration.maxWrapperDepth,
-            timeout: configuration.wrapperTimeout
-        )
+        self.resourceLoader = configuration.loader ?? VASTURLSessionLoader()
     }
 
     // MARK: - Loading
@@ -381,14 +377,14 @@ public final class VASTAdSession: ObservableObject {
     ///   `<Error>` URI collected on the way down has already been fired, as
     ///   §2.3.5.1 requires, before this throws.
     public func load(tag url: URL) async throws {
-        let resolver = resolver
+        let resolver = makeResolver()
         try await load { try await resolver.resolve(tag: url) }
     }
 
     /// Loads a response already in hand. `baseURL` should be supplied when known,
     /// so that a relative `VASTAdTagURI` inside it can still be followed.
     public func load(xml: String, baseURL: URL? = nil) async throws {
-        let resolver = resolver
+        let resolver = makeResolver()
         try await load { try await resolver.resolve(xml: xml, baseURL: baseURL) }
     }
 
@@ -495,12 +491,14 @@ public final class VASTAdSession: ObservableObject {
             surface.trailingAnchor.constraint(equalTo: container.trailingAnchor),
         ])
         attachedSurface = surface
+        refreshMeasurementSurface()
         return surface
     }
 
     public func detach() {
         attachedSurface?.removeFromSuperview()
         attachedSurface = nil
+        refreshMeasurementSurface()
     }
 
     /// Records a click on the creative.
@@ -511,6 +509,9 @@ public final class VASTAdSession: ObservableObject {
     @discardableResult
     public func click() -> URL? {
         guard let ad = currentAd else { return nil }
+        if ad.linear.clickThrough != nil, activeEngine?.isFinished == false {
+            measurementRun?.record(.clickThrough)
+        }
         let beacons = ad.linear.clickTracking.map {
             VASTBeacon(kind: .clickTracking, url: $0, adID: ad.id)
         }
@@ -561,8 +562,7 @@ public final class VASTAdSession: ObservableObject {
         skipRequested = true
         if var engine = activeEngine {
             let beacons = engine.userDidSkip()
-            activeEngine = engine
-            send(beacons)
+            publish(engine, beacons: beacons)
         }
         // Ending the tick stream lets the pod loop advance to the next ad.
         activeClock?.stop()
@@ -593,8 +593,7 @@ public final class VASTAdSession: ObservableObject {
     /// SDK does not own: the Picture in Picture window's own pause button, or a
     /// host reaching for `AVPlayer` directly. Both used to be invisible — the
     /// `pause` and `resume` §3.14.1 asks for went unsent, `state` went on
-    /// claiming the ad was playing, and any measurement layer, which reads the
-    /// beacons, was told the same thing.
+    /// claiming the ad was playing, and observers missed the transition.
     ///
     /// Routed through `pause()` and `resume()` rather than reported separately,
     /// so a stop the viewer made and a stop the host made produce the same
@@ -612,7 +611,11 @@ public final class VASTAdSession: ObservableObject {
         // Reporting `pause` after `complete` is a sequence no ad server should
         // ever be sent, so the end of the ad is not a pause.
         guard let engine = activeEngine, !engine.isFinished else { return }
-        guard remainingTime > Self.endOfCreativeMargin else { return }
+        if remainingTime <= Self.endOfCreativeMargin {
+            guard let item = player.currentItem, item.duration.isNumeric else { return }
+            let position = item.currentTime()
+            guard position.isNumeric, position < item.duration else { return }
+        }
 
         // Leaving the app stops decoding too, and that is the system, not the
         // viewer — it lifts on its own and `resumeIfNeeded()` restarts it. The
@@ -657,8 +660,14 @@ public final class VASTAdSession: ObservableObject {
     public func report(_ event: VASTAd.TrackingEvent) {
         guard var engine = activeEngine else { return }
         let beacons = engine.report(event)
-        activeEngine = engine
-        send(beacons)
+        publish(engine, beacons: beacons)
+        switch event {
+        case .playerExpand, .expand: setMeasurementPlayerState(.expanded)
+        case .fullscreen: setMeasurementPlayerState(.fullscreen)
+        case .playerCollapse, .collapse: setMeasurementPlayerState(.collapsed)
+        case .exitFullscreen: setMeasurementPlayerState(.normal)
+        default: break
+        }
     }
 
     /// Abandons the break and hands the player back to the host.
@@ -675,9 +684,9 @@ public final class VASTAdSession: ObservableObject {
         // restore the host's item and resume it.
         activePlayback?.abort()
         activeBreak?.cancel()
-        // Cleared, not just cancelled. A cancelled task the session still holds
-        // is still a task the session holds.
-        activeBreak = nil
+        // Keep the task until its defer has restored the player. A subsequent
+        // load must await that cleanup before presenting the next ad.
+        if let run = measurementRun { finishMeasurement(run) }
         activePlayback = nil
         activeClock?.stop()
         activeClock = nil

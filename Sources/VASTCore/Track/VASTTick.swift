@@ -24,7 +24,15 @@ public struct VASTTick: Sendable, Equatable {
     /// `false` once the host swapped the player's item out from under the ad.
     public let itemIsOurs: Bool
     public let isMuted: Bool
+    /// True once this creative has produced a video frame for presentation.
+    /// Custom clocks must provide this evidence, even when rate is positive.
+    public let hasRenderedFrame: Bool
+    public let isBuffering: Bool
+    /// Effective volume of this player after muting, in 0...1.
+    public let volume: Float
 
+    /// Legacy clocks do not provide frame evidence. Upgrade to the initializer
+    /// below to report impressions and presentation milestones.
     public init(
         adTime: TimeInterval,
         duration: TimeInterval?,
@@ -33,11 +41,29 @@ public struct VASTTick: Sendable, Equatable {
         itemIsOurs: Bool = true,
         isMuted: Bool = false
     ) {
+        self.init(adTime: adTime, duration: duration, rate: rate, wallClock: wallClock,
+                  itemIsOurs: itemIsOurs, isMuted: isMuted, hasRenderedFrame: false)
+    }
+
+    public init(
+        adTime: TimeInterval,
+        duration: TimeInterval?,
+        rate: Float,
+        wallClock: TimeInterval,
+        itemIsOurs: Bool = true,
+        isMuted: Bool = false,
+        hasRenderedFrame: Bool,
+        isBuffering: Bool = false,
+        volume: Float = 1
+    ) {
         self.adTime = adTime
         self.duration = duration
         self.rate = rate
         self.wallClock = wallClock
         self.itemIsOurs = itemIsOurs
         self.isMuted = isMuted
+        self.hasRenderedFrame = hasRenderedFrame
+        self.isBuffering = isBuffering
+        self.volume = isMuted || !volume.isFinite ? 0 : min(1, max(0, volume))
     }
 }

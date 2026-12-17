@@ -88,6 +88,20 @@ final class VASTBeaconDeliveryTests: XCTestCase {
         XCTAssertEqual(held, 1, "the impression that paid for the break was dropped")
     }
 
+    func testMeasurementResultsHaveOneAttemptAndNeverEnterTheRetryQueue() async {
+        FailingProtocol.reset(failing: true)
+        let transport = VASTURLSessionTransport(session: Self.stubbedSession(), maxAttempts: 2, queue: queue)
+        let kinds: [VASTBeacon.Kind] = [
+            .verificationNotExecuted(.resourceLoadError), .viewable, .notViewable, .viewUndetermined
+        ]
+        await transport.fire(kinds.enumerated().map {
+            VASTBeacon(kind: $0.element, url: Self.url("result-\($0.offset)"), adID: "a")
+        })
+        XCTAssertEqual(FailingProtocol.requested.sorted(), ["result-0", "result-1", "result-2", "result-3"])
+        let held = await queue.count()
+        XCTAssertEqual(held, 0)
+    }
+
     func testABeaconThatLandsIsNotQueued() async {
         FailingProtocol.reset(failing: false)
         let transport = VASTURLSessionTransport(

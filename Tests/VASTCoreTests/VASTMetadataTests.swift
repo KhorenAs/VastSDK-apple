@@ -79,9 +79,7 @@ final class VASTMetadataTests: XCTestCase {
         XCTAssertNil(ad.viewableImpression)
     }
 
-    /// The only outcome this player can honestly claim, and it goes out with the
-    /// impression. Silence would let a buyer count an unmeasured impression as
-    /// measured — the mistake `verificationNotExecuted` exists to prevent.
+    /// Resolve unknown at the end, after the host had a chance to measure.
     func testViewUndeterminedIsReportedWhenNothingCanMeasure() throws {
         let ad = try Self.ad(inLine: """
         <ViewableImpression>
@@ -91,8 +89,9 @@ final class VASTMetadataTests: XCTestCase {
         """)
         var engine = VASTTrackingEngine(ad: ad, duration: 20, measurementWillRun: false)
 
-        let fired = engine.advance(to: VASTTick(adTime: 0, duration: 20, rate: 1, wallClock: 0))
-
+        let start = engine.advance(to: VASTTick(adTime: 0, duration: 20, rate: 1, wallClock: 0, hasRenderedFrame: true))
+        XCTAssertFalse(start.contains { $0.kind == .viewUndetermined })
+        let fired = engine.userDidSkip()
         XCTAssertTrue(
             fired.contains { $0.kind == .viewUndetermined },
             "the response asked about viewability and heard nothing back"
@@ -113,7 +112,7 @@ final class VASTMetadataTests: XCTestCase {
         """)
         var engine = VASTTrackingEngine(ad: ad, duration: 20, measurementWillRun: true)
 
-        let fired = engine.advance(to: VASTTick(adTime: 0, duration: 20, rate: 1, wallClock: 0))
+        let fired = engine.advance(to: VASTTick(adTime: 0, duration: 20, rate: 1, wallClock: 0, hasRenderedFrame: true))
         XCTAssertFalse(fired.contains { $0.kind == .viewUndetermined })
     }
 
@@ -190,7 +189,7 @@ final class VASTMetadataTests: XCTestCase {
         </VideoClicks>
         """)
         var engine = VASTTrackingEngine(ad: ad, duration: 20)
-        _ = engine.advance(to: VASTTick(adTime: 0, duration: 20, rate: 1, wallClock: 0))
+        _ = engine.advance(to: VASTTick(adTime: 0, duration: 20, rate: 1, wallClock: 0, hasRenderedFrame: true))
 
         let fired = engine.reportCustomClick()
         XCTAssertEqual(fired.map(\.url.lastPathComponent), ["custom"])

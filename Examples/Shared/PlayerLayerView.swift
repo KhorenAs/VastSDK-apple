@@ -5,6 +5,7 @@
 
 import SwiftUI
 import AVFoundation
+import VASTKit
 
 /// A bare `AVPlayerLayer`, with no system controls of its own.
 ///
@@ -15,6 +16,7 @@ import AVFoundation
 /// scrubber exists at all.
 struct PlayerLayerView {
     let player: AVPlayer
+    let session: VASTAdSession
     var gravity: AVLayerVideoGravity = .resizeAspect
     /// Handed the layer once it exists.
     ///
@@ -33,16 +35,23 @@ extension PlayerLayerView: NSViewRepresentable {
     func makeNSView(context: Context) -> PlayerHostView {
         let view = PlayerHostView()
         view.attach(player: player, gravity: gravity)
+        view.measure(in: session)
         onLayer?(view.playerLayer)
         return view
     }
 
     func updateNSView(_ nsView: PlayerHostView, context: Context) {
         nsView.attach(player: player, gravity: gravity)
+        nsView.measure(in: session)
+    }
+
+    static func dismantleNSView(_ view: PlayerHostView, coordinator: ()) {
+        view.measurementSession?.clearMeasurementView(view)
     }
 }
 
 final class PlayerHostView: NSView {
+    weak var measurementSession: VASTAdSession?
 
     let playerLayer = AVPlayerLayer()
 
@@ -77,16 +86,23 @@ extension PlayerLayerView: UIViewRepresentable {
     func makeUIView(context: Context) -> PlayerHostView {
         let view = PlayerHostView()
         view.attach(player: player, gravity: gravity)
+        view.measure(in: session)
         onLayer?(view.playerLayer)
         return view
     }
 
     func updateUIView(_ uiView: PlayerHostView, context: Context) {
         uiView.attach(player: player, gravity: gravity)
+        uiView.measure(in: session)
+    }
+
+    static func dismantleUIView(_ view: PlayerHostView, coordinator: ()) {
+        view.measurementSession?.clearMeasurementView(view)
     }
 }
 
 final class PlayerHostView: UIView {
+    weak var measurementSession: VASTAdSession?
 
     override class var layerClass: AnyClass { AVPlayerLayer.self }
 
@@ -107,3 +123,12 @@ final class PlayerHostView: UIView {
 }
 
 #endif
+
+extension PlayerHostView {
+    func measure(in session: VASTAdSession) {
+        guard measurementSession !== session else { return }
+        measurementSession?.clearMeasurementView(self)
+        measurementSession = session
+        session.setMeasurementView(self, playerLayer: playerLayer)
+    }
+}

@@ -114,6 +114,10 @@ final class AdBreakWindowController: NSWindowController {
         adSurface = surface
         playerView.addSubview(hostSkip, positioned: .above, relativeTo: nil)
         hostSkip.translatesAutoresizingMaskIntoConstraints = false
+        screen.session.setMeasurementView(
+            playerView, playerLayer: playerView.playerLayer,
+            obstructions: [.init(view: hostSkip, purpose: .videoControls, reason: "Skip ad")]
+        )
 
         buildTransport()
 

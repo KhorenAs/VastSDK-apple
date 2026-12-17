@@ -16,29 +16,16 @@ public struct VASTTrackingEngine: Sendable {
     /// is treated as a seek rather than playback.
     public static let seekTolerance: TimeInterval = 0.75
 
-    /// Fraction of the creative that counts as "played to the end". Declared
-    /// `<Duration>` and real media length routinely differ by a fraction of a
-    /// second, and the last tick rarely lands exactly on the final frame.
+    /// Retained for source compatibility. A percentage or timeout cannot prove completion.
     public static let completionThreshold = 0.97
-
-    /// How close to the end, in seconds, the engine will call the creative
-    /// finished *by itself*, with no word from the player.
-    ///
-    /// A margin rather than a fraction, because the gap that matters is one tick
-    /// and a tick is a fixed 200ms whether the creative runs ten seconds or
-    /// sixty. Holding a ratio constant instead held the wrong quantity constant:
-    /// the same 0.97 stopped a thirty-second ad with nearly a second unplayed —
-    /// usually where the logo is — and a ten-second one with a third of that.
-    ///
-    /// Tightening the ratio instead would have been worse than either. At 200ms
-    /// per tick no ad ever reaches 0.995 coverage, so every break would have hung
-    /// on the player's end-of-item signal, and any break that missed it would
-    /// have sat on its last frame until the stall watchdog noticed.
-    ///
-    /// `completionThreshold` is a different question and keeps its own value: it
-    /// asks whether enough of the creative was *watched*, which is what a
-    /// declared `<Duration>` disagreeing with the real media was always about.
+    /// Maximum sampling gap allowed only *with* the player's end-of-item signal.
     public static let selfCompletionMargin: TimeInterval = 0.25
+
+    /// Events from the most recent input. Consume before passing the next input.
+    public private(set) var playbackEvents: [VASTPlaybackEvent] = []
+    public private(set) var didComplete = false
+    private var isBuffering = false
+    private var volume: Float?
 
     private let ad: VASTAd
     /// Starts from `<Duration>` and is replaced by the player's own figure as
@@ -64,7 +51,7 @@ public struct VASTTrackingEngine: Sendable {
 
     private var fired: Set<VASTAd.TrackingEvent> = []
     private var firedProgress: Set<Int> = []
-    private var firedImpression = false
+    public private(set) var firedImpression = false
     private var previous: VASTTick?
     /// True when the caller pinned the duration, in which case reported values
     /// are ignored.
@@ -87,6 +74,7 @@ public struct VASTTrackingEngine: Sendable {
     // MARK: - Input
 
     public mutating func advance(to tick: VASTTick) -> [VASTBeacon] {
+        playbackEvents.removeAll(keepingCapacity: true)
         guard !isFinished else { return [] }
 
         // The host replaced the player item mid-ad. Nothing after this point can
@@ -98,19 +86,25 @@ public struct VASTTrackingEngine: Sendable {
         var beacons: [VASTBeacon] = []
         defer { previous = tick }
 
-        if !durationIsPinned, let reported = tick.duration, reported > 0 {
+        if !durationIsPinned, let reported = tick.duration, reported.isFinite, reported > 0 {
             duration = reported
         }
 
-        if tick.rate > 0 {
-            beacons += startIfNeeded()
-            advanceWatched(with: tick)
+        if firedImpression {
+            noteBuffering(tick.isBuffering)
+            noteVolume(tick.volume)
         }
-
+        if tick.rate > 0, !tick.isBuffering, tick.hasRenderedFrame || firedImpression {
+            if !firedImpression {
+                volume = tick.volume
+                beacons += startIfNeeded()
+            }
+            if tick.rate == 1 { advanceWatched(with: tick) }
+        }
+        guard firedImpression else { return [] }
         beacons += quartileBeacons()
         beacons += progressBeacons()
-
-        if duration > 0, watched >= duration - Self.selfCompletionMargin {
+        if duration > 0, watched >= duration {
             beacons += finish()
         }
         return beacons
@@ -123,6 +117,7 @@ public struct VASTTrackingEngine: Sendable {
     /// could not be sent by anyone, which is why every `<Tracking event="loaded">`
     /// in every response went unanswered.
     public mutating func creativeDidLoad() -> [VASTBeacon] {
+        playbackEvents.removeAll(keepingCapacity: true)
         guard !isFinished else { return [] }
         return fire(.loaded)
     }
@@ -137,35 +132,53 @@ public struct VASTTrackingEngine: Sendable {
     /// `complete` still requires the creative to have actually been watched
     /// through — reaching the end by seeking is not completion (§3.14.1).
     public mutating func playbackDidReachEnd() -> [VASTBeacon] {
+        playbackEvents.removeAll(keepingCapacity: true)
         guard !isFinished else { return [] }
-        var beacons = progressBeacons()
-        if watched >= duration * Self.completionThreshold {
-            beacons += fire(.complete)
+        // A final notification can precede the next periodic observation. Never
+        // use percentage alone, zero coverage, or a seek as evidence.
+        guard firedImpression, duration > 0, watched > 0,
+              watched >= duration - Self.selfCompletionMargin else {
+            return fail(.mediaFileDisplayProblem)
         }
-        isFinished = true
-        return beacons
+        watched = duration
+        return quartileBeacons() + progressBeacons() + finish()
     }
 
-    /// Playback stopped advancing and is not going to resume.
-    ///
-    /// A creative that stalls *after* being watched through is finished, not
-    /// broken. Reporting 402 for its last few frames would tell the ad server a
-    /// delivered impression had failed — and with the engine no longer ending the
-    /// ad at 97%, the end of a creative is exactly where a final stall now lands.
     public mutating func playbackDidStall() -> [VASTBeacon] {
-        guard !isFinished else { return [] }
-        if duration > 0, watched >= duration * Self.completionThreshold {
-            return playbackDidReachEnd()
-        }
-        return fail(.mediaFileTimeout)
+        fail(.mediaFileTimeout)
+    }
+
+    public mutating func bufferingChanged(_ buffering: Bool) {
+        playbackEvents.removeAll(keepingCapacity: true)
+        guard firedImpression, !isFinished else { return }
+        noteBuffering(buffering)
+    }
+
+    private mutating func noteBuffering(_ buffering: Bool) {
+        guard buffering != isBuffering else { return }
+        isBuffering = buffering
+        playbackEvents.append(buffering ? .bufferStart : .bufferFinish)
+    }
+
+    public mutating func volumeChanged(_ newValue: Float) {
+        playbackEvents.removeAll(keepingCapacity: true)
+        guard firedImpression, !isFinished, newValue.isFinite else { return }
+        noteVolume(min(1, max(0, newValue)))
+    }
+
+    private mutating func noteVolume(_ newValue: Float) {
+        guard volume != newValue else { return }
+        volume = newValue
+        playbackEvents.append(.volumeChange(newValue))
     }
 
     public mutating func userDidSkip() -> [VASTBeacon] {
+        playbackEvents.removeAll(keepingCapacity: true)
         guard !isFinished else { return [] }
         isFinished = true
         // A skipped ad may still owe progress beacons that its watched time
         // already earned (§3.14.1), so those are emitted before `skip`.
-        return progressBeacons() + fire(.skip)
+        return progressBeacons() + fire(.skip) + viewabilityUndetermined()
     }
 
     /// Reports a player-operation event the engine cannot observe from ticks —
@@ -174,14 +187,17 @@ public struct VASTTrackingEngine: Sendable {
     /// Quartile and lifecycle events are derived from playback instead and are
     /// not accepted here, so a host cannot fabricate a billable impression.
     public mutating func report(_ event: VASTAd.TrackingEvent) -> [VASTBeacon] {
+        playbackEvents.removeAll(keepingCapacity: true)
         guard !isFinished, event.isHostReportable else { return [] }
         return fire(event)
     }
 
     public mutating func fail(_ error: VASTError) -> [VASTBeacon] {
+        playbackEvents.removeAll(keepingCapacity: true)
         guard !isFinished else { return [] }
         isFinished = true
-        return ad.errors.map { VASTBeacon(kind: .error(error), url: $0, adID: ad.id) }
+        playbackEvents.append(.error(error))
+        return ad.errors.map { VASTBeacon(kind: .error(error), url: $0, adID: ad.id) } + viewabilityUndetermined()
     }
 
     // MARK: - Rules
@@ -200,7 +216,12 @@ public struct VASTTrackingEngine: Sendable {
             return
         }
         let elapsed = max(0, tick.wallClock - previous.wallClock) * Double(tick.rate)
-        let reachable = watched + elapsed + Self.seekTolerance
+        // The normal seek tolerance would turn a late scrub (19.4 to 20
+        // seconds in 10 ms) into a completed ad. Near the end allow only
+        // the final observation interval on top of actual elapsed time.
+        let tolerance = tick.adTime >= duration - Self.selfCompletionMargin
+            ? Self.selfCompletionMargin : Self.seekTolerance
+        let reachable = watched + elapsed + tolerance
         guard tick.adTime <= reachable else { return }
         watched = max(watched, tick.adTime)
     }
@@ -209,13 +230,13 @@ public struct VASTTrackingEngine: Sendable {
         var beacons: [VASTBeacon] = []
         if !firedImpression {
             firedImpression = true
+            playbackEvents.append(.impression)
             beacons += ad.impressions.map {
                 VASTBeacon(kind: .impression, url: $0, adID: ad.id)
             }
             // Reported with the impression, not later: the vendor is deciding
             // right now whether this session counts as measured.
             beacons += verificationsNotExecuted()
-            beacons += viewabilityUndetermined()
             beacons += fire(.creativeView)
         }
         beacons += fire(.start)
@@ -224,16 +245,12 @@ public struct VASTTrackingEngine: Sendable {
 
     /// One beacon per tracker of every vendor whose code will not run.
     ///
-    /// Reason 2 (`resourceLoadError`) never originates here — only whoever tried
+    /// Reason 3 (`resourceLoadError`) never originates here — only whoever tried
     /// to load a resource can report that, and by definition nothing tried.
     private func verificationsNotExecuted() -> [VASTBeacon] {
         guard !measurementWillRun else { return [] }
         return ad.adVerifications.flatMap { verification in
-            let reason: VASTAd.Verification.NotExecutedReason =
-                verification.omidResource == nil ? .resourceNotSupported : .notExecuted
-            return verification.notExecutedTrackers.map {
-                VASTBeacon(kind: .verificationNotExecuted(reason), url: $0, adID: ad.id)
-            }
+            verification.failureBeacons(reason: .resourceNotSupported, adID: ad.id)
         }
     }
 
@@ -244,7 +261,7 @@ public struct VASTTrackingEngine: Sendable {
     /// wrong one: an unmeasured impression left silent is counted as measured by
     /// whoever asked.
     private func viewabilityUndetermined() -> [VASTBeacon] {
-        guard !measurementWillRun, let asked = ad.viewableImpression else { return [] }
+        guard firedImpression, !measurementWillRun, let asked = ad.viewableImpression else { return [] }
         return asked.viewUndetermined.map {
             VASTBeacon(kind: .viewUndetermined, url: $0, adID: ad.id)
         }
@@ -252,6 +269,7 @@ public struct VASTTrackingEngine: Sendable {
 
     /// `<CustomClick>` — an interaction the host saw and the engine cannot.
     public mutating func reportCustomClick() -> [VASTBeacon] {
+        playbackEvents.removeAll(keepingCapacity: true)
         guard !isFinished else { return [] }
         return ad.linear.customClicks.map {
             VASTBeacon(kind: .customClick, url: $0, adID: ad.id)
@@ -274,6 +292,7 @@ public struct VASTTrackingEngine: Sendable {
             let offset = event.offset.seconds(forDuration: duration)
             guard watched >= offset, !firedProgress.contains(index) else { continue }
             firedProgress.insert(index)
+            if !playbackEvents.contains(.progress(offset)) { playbackEvents.append(.progress(offset)) }
             beacons.append(VASTBeacon(kind: .progress(offset), url: event.url, adID: ad.id))
         }
         return beacons
@@ -281,7 +300,8 @@ public struct VASTTrackingEngine: Sendable {
 
     private mutating func finish() -> [VASTBeacon] {
         isFinished = true
-        return fire(.complete)
+        didComplete = true
+        return fire(.complete) + viewabilityUndetermined()
     }
 
     /// Emits an event's URIs at most once when the event is once-only.
@@ -289,6 +309,18 @@ public struct VASTTrackingEngine: Sendable {
         if event.isOnce {
             guard !fired.contains(event) else { return [] }
             fired.insert(event)
+        }
+        switch event {
+        case .loaded: playbackEvents.append(.loaded)
+        case .start: playbackEvents.append(.start(duration: duration, volume: volume ?? 0))
+        case .firstQuartile: playbackEvents.append(.firstQuartile)
+        case .midpoint: playbackEvents.append(.midpoint)
+        case .thirdQuartile: playbackEvents.append(.thirdQuartile)
+        case .complete: playbackEvents.append(.complete)
+        case .pause: noteBuffering(false); playbackEvents.append(.pause)
+        case .resume: playbackEvents.append(.resume)
+        case .skip: playbackEvents.append(.skip)
+        default: break
         }
         return event.equivalents
             .flatMap { ad.linear.trackingEvents[$0] ?? [] }

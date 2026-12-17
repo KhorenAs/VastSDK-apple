@@ -14,10 +14,8 @@ import UIKit
 /// Default transport: a plain `GET` per beacon, concurrently, with one retry —
 /// and what fails is kept rather than lost.
 ///
-/// At-least-once delivery is safe by design: a VAST tracking URI carries its own
-/// event identity, so a repeat is de-duplicated by the ad server rather than
-/// double-counted. That is what makes the two things below possible, and both are
-/// about the same failure — an impression the ad server never heard about.
+/// Verification and viewability results have one delivery attempt and never
+/// enter the retry queue. The retry policy below applies to ordinary trackers.
 ///
 /// **Undelivered beacons are queued.** Anything that fails every attempt goes to
 /// `VASTBeaconQueue`, which persists it and hands it back on a later flush,
@@ -82,8 +80,14 @@ public struct VASTURLSessionTransport: iVASTBeaconTransport {
             // beacon.
             let retries = await queue?.takeForRetry() ?? []
             await deliver(
-                retries.map { Outgoing(url: $0.url, queued: $0) }
-                    + beacons.map { Outgoing(url: $0.url, queued: nil) }
+                retries.map { Outgoing(url: $0.url, queued: $0, retryable: true) }
+                    + beacons.map { beacon in
+                        let retryable: Bool = switch beacon.kind {
+                        case .verificationNotExecuted, .viewable, .notViewable, .viewUndetermined: false
+                        default: true
+                        }
+                        return Outgoing(url: beacon.url, queued: nil, retryable: retryable)
+                    }
             )
         }
     }
@@ -93,6 +97,7 @@ public struct VASTURLSessionTransport: iVASTBeaconTransport {
     private struct Outgoing: Sendable {
         let url: URL
         let queued: VASTBeaconQueue.Entry?
+        let retryable: Bool
     }
 
     /// What fails goes back to the queue: a first send as new, a retry as the
@@ -105,12 +110,12 @@ public struct VASTURLSessionTransport: iVASTBeaconTransport {
                 // A first send gets its immediate retry; a queued one has had that
                 // already, and one attempt per batch is what keeps a dead
                 // tracker's backlog from doubling every flush.
-                let attempts = beacon.queued == nil ? maxAttempts : 1
+                let attempts = beacon.retryable && beacon.queued == nil ? maxAttempts : 1
                 group.addTask { await send(beacon.url, attempts: attempts) ? nil : beacon }
             }
             var failed: [Outgoing] = []
             for await beacon in group {
-                if let beacon { failed.append(beacon) }
+                if let beacon, beacon.retryable { failed.append(beacon) }
             }
             return failed
         }

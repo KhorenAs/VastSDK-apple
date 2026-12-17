@@ -47,8 +47,8 @@ final class VASTRealWorldTagTests: XCTestCase {
     func testFiringPlayerExpandAlsoFiresLegacyFullscreenURI() throws {
         let ad = try adFoxAd()
         var engine = VASTTrackingEngine(ad: ad)
-        _ = engine.advance(to: VASTTick(adTime: 0, duration: 24, rate: 1, wallClock: 0))
-        _ = engine.advance(to: VASTTick(adTime: 1, duration: 24, rate: 1, wallClock: 1))
+        _ = engine.advance(to: VASTTick(adTime: 0, duration: 24, rate: 1, wallClock: 0, hasRenderedFrame: true))
+        _ = engine.advance(to: VASTTick(adTime: 1, duration: 24, rate: 1, wallClock: 1, hasRenderedFrame: true))
 
         let fired = engine.report(.playerExpand).map(\.url.lastPathComponent)
         XCTAssertEqual(Set(fired), ["fullscreen", "expand"])

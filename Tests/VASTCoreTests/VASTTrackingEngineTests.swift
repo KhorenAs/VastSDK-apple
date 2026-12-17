@@ -37,7 +37,7 @@ final class VASTTrackingEngineTests: XCTestCase {
     }
 
     private func tick(_ time: TimeInterval, _ wall: TimeInterval, rate: Float = 1, ours: Bool = true) -> VASTTick {
-        VASTTick(adTime: time, duration: 30, rate: rate, wallClock: wall, itemIsOurs: ours)
+        VASTTick(adTime: time, duration: 30, rate: rate, wallClock: wall, itemIsOurs: ours, hasRenderedFrame: true)
     }
 
     /// Runs a tick sequence and returns the events that fired, in order.
@@ -204,6 +204,8 @@ private extension VASTBeacon {
         case .clickTracking: "clickTracking"
         case .error(let error): "error \(error.rawValue)"
         case .verificationNotExecuted(let reason): "verificationNotExecuted \(reason.rawValue)"
+        case .viewable: "viewable"
+        case .notViewable: "notViewable"
         case .viewUndetermined: "viewUndetermined"
         case .customClick: "customClick"
         }
@@ -280,7 +282,7 @@ extension VASTTrackingEngineTests {
     /// fraction of a second; the player's figure replaces it.
     func testReportedDurationReplacesTheDeclaredOne() {
         var engine = VASTTrackingEngine(ad: makeAd(duration: 24))
-        _ = engine.advance(to: VASTTick(adTime: 0, duration: 24.04, rate: 1, wallClock: 0))
+        _ = engine.advance(to: VASTTick(adTime: 0, duration: 24.04, rate: 1, wallClock: 0, hasRenderedFrame: true))
         XCTAssertEqual(engine.duration, 24.04, accuracy: 0.001)
     }
 
@@ -292,7 +294,7 @@ extension VASTTrackingEngineTests {
     /// As a ratio the same figure took nearly a second off a thirty-second ad and
     /// a third of that off a ten-second one — the wrong quantity to hold
     /// constant, and the longer the creative the more of its ending was lost.
-    func testTheCutAtTheEndIsWithinOneTickWhateverTheDuration() {
+    func testFullDurationIsRequiredWithoutAnEndSignal() {
         let interval = 0.2
 
         for duration in [10.0, 30.0, 60.0] {
@@ -300,9 +302,9 @@ extension VASTTrackingEngineTests {
             var completedAt: TimeInterval?
             var time = 0.0
 
-            while time <= duration, completedAt == nil {
+            while time <= duration + interval, completedAt == nil {
                 let fired = engine.advance(to: VASTTick(
-                    adTime: time, duration: duration, rate: 1, wallClock: time
+                    adTime: time, duration: duration, rate: 1, wallClock: time, hasRenderedFrame: true
                 )).map(\.label)
                 if fired.contains("complete") { completedAt = time }
                 time += interval
@@ -310,17 +312,14 @@ extension VASTTrackingEngineTests {
 
             let completed = try? XCTUnwrap(completedAt)
             XCTAssertNotNil(completed, "a \(Int(duration))s creative never completed")
-            XCTAssertLessThanOrEqual(
-                duration - (completed ?? 0), interval + 0.001,
-                "a \(Int(duration))s creative lost more than one tick of its ending"
-            )
+            XCTAssertGreaterThanOrEqual(completed ?? 0, duration)
         }
     }
 
     /// A creative that stalls *after* being watched through is finished, not
     /// broken. Reporting 402 for its last frames would tell the ad server that a
     /// delivered impression had failed.
-    func testAStallPastTheWatchedThresholdCompletesRatherThanFailing() {
+    func testAStallAtNinetyEightPercentDoesNotComplete() {
         var engine = VASTTrackingEngine(ad: makeAd(duration: 30), duration: 30)
         _ = engine.advance(to: tick(0, 0))
         for second in 1...29 {
@@ -331,8 +330,8 @@ extension VASTTrackingEngineTests {
         XCTAssertFalse(engine.isFinished)
 
         let beacons = engine.playbackDidStall().map(\.label)
-        XCTAssertTrue(beacons.contains("complete"), "29.5 of 30 seconds is a watched creative")
-        XCTAssertFalse(beacons.contains("error 402"))
+        XCTAssertEqual(beacons, ["error 402"])
+        XCTAssertFalse(engine.didComplete)
         XCTAssertTrue(engine.isFinished)
     }
 

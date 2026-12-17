@@ -40,7 +40,14 @@ extension VASTAdSession {
             return await self.runBreak()
         }
         activeBreak = task
-        let outcome = await task.value
+        let outcome = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+            Task { @MainActor [weak self] in
+                if self?.activeBreak == task { self?.stop() }
+            }
+        }
         if activeBreak == task { activeBreak = nil }
         return outcome
     }
@@ -105,14 +112,14 @@ extension VASTAdSession {
             warmNextCreative(after: scheduler, using: playback)
 
             var outcome = await playOne(queued, using: playback)
-            if case .failed = outcome, let substitute = scheduler.substituteForFailure() {
+            if case .failed = outcome, !Task.isCancelled, !playback.isAborted,
+               let substitute = scheduler.substituteForFailure() {
                 outcome = await playOne(substitute, using: playback)
             }
             lastOutcome = outcome
         }
 
-        self.scheduler = scheduler
-        state = .finished(lastOutcome)
+        if !Task.isCancelled && !playback.isAborted { state = .finished(lastOutcome) }
         return lastOutcome
     }
 
@@ -142,10 +149,19 @@ extension VASTAdSession {
         state = .loading
         lastTick = nil
 
-        // The engine reports verificationNotExecuted unless told something will
-        // run the vendors' code. It cannot see the measurement layer itself, so
-        // the answer is passed in.
-        var engine = VASTTrackingEngine(ad: ad, measurementWillRun: measurement != nil)
+        // The run owns verification and viewability, including fallback
+        // reporting when the host has not installed an adapter.
+        var engine = VASTTrackingEngine(ad: ad, measurementWillRun: true)
+        let run = VASTMeasurementRun(session: self, ad: ad)
+        measurementRun = run
+        defer {
+            finishMeasurement(run)
+            activeClock = nil
+            activeEngine = nil
+            skipRequested = false
+        }
+        run.begin(surface: measurementSurface)
+        guard !Task.isCancelled, !playback.isAborted else { return .failed(.mediaFileTimeout) }
 
         // §2.3: "nor should the media player play the Skippable Ad as a Linear
         // Ad (without skip controls)". A host that cannot offer the control is
@@ -169,10 +185,11 @@ extension VASTAdSession {
         let item: AVPlayerItem
         do {
             item = try await playback.begin(mediaFile: file)
-        } catch let error as VASTError {
-            return fail(error, ad: ad, engine: &engine)
         } catch {
-            return fail(.mediaFileDisplayProblem, ad: ad, engine: &engine)
+            // The readiness wait also exits on stop, replacement or cancellation.
+            // In that case no creative failed and the ad server is owed no error.
+            guard !Task.isCancelled, !playback.isAborted else { return .failed(.mediaFileTimeout) }
+            return fail(error as? VASTError ?? .mediaFileDisplayProblem, ad: ad, engine: &engine)
         }
 
         // The creative became playable, but the break may have been abandoned
@@ -183,7 +200,20 @@ extension VASTAdSession {
 
         // Before the impression: the creative is ready, which is what `loaded`
         // means, and it happens whether or not the ad is ever seen.
-        send(engine.creativeDidLoad())
+        let clock: any iVASTClock
+        let suppliedClock = configuration.clock
+        let usesPlayerClock = suppliedClock == nil
+        if let suppliedClock {
+            clock = suppliedClock
+        } else {
+            let playerClock = VASTPlayerClock(player: player, adItem: item)
+            playerClock.presentationLayer = { [weak self] in self?.videoLayer }
+            clock = playerClock
+        }
+        activeClock = clock
+        let loaded = engine.creativeDidLoad()
+        publish(engine, beacons: loaded)
+        guard !Task.isCancelled, !playback.isAborted else { return .failed(.mediaFileTimeout) }
 
         state = .playing
         verifyClickPath(for: ad)
@@ -193,18 +223,10 @@ extension VASTAdSession {
         // `<Duration>` rather than the player's: the item has only just become
         // playable, and the declared length is what the countdown is using too.
         nowPlaying?.adDidStart(ad, duration: ad.linear.duration)
-        // Before the impression: a measurement session has to exist for the
-        // impression it is being asked to attest to.
-        measurement?.begin(VASTMeasurementContext(ad: ad, adView: attachedSurface))
         delegate?.session(self, didStart: ad, at: adPosition)
-
-        // A host with its own playback-time accounting — or a test with a
-        // scripted sequence — supplies the clock; the built-in one is what binds
-        // to the item just created, which is why it cannot be built any earlier.
-        let clock = configuration.clock ?? VASTPlayerClock(player: player, adItem: item)
-        self.activeClock = clock
-        self.activeEngine = engine
-        defer { activeClock = nil; activeEngine = nil }
+        guard !Task.isCancelled, !playback.isAborted else { return .failed(.mediaFileTimeout) }
+        let observations = usesPlayerClock ? observePlayback(for: run) : []
+        defer { observations.forEach { $0.invalidate() } }
 
         // The item reaching its end is the authoritative signal that the creative
         // is over. Watch time alone cannot be trusted for this: stalls are
@@ -216,14 +238,34 @@ extension VASTAdSession {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, var engine = self.activeEngine else { return }
+                guard let self, self.measurementRun === run, var engine = self.activeEngine else { return }
                 let beacons = engine.playbackDidReachEnd()
-                self.activeEngine = engine
-                self.send(beacons)
+                self.publish(engine, beacons: beacons)
                 self.activeClock?.stop()
             }
         }
-        defer { NotificationCenter.default.removeObserver(endOfItem) }
+        let itemFailure = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.measurementRun === run, var engine = self.activeEngine else { return }
+                let beacons = engine.fail(.mediaFileDisplayProblem)
+                self.publish(engine, beacons: beacons)
+                self.activeClock?.stop()
+            }
+        }
+        defer {
+            NotificationCenter.default.removeObserver(endOfItem)
+            NotificationCenter.default.removeObserver(itemFailure)
+        }
+        let playerTicks = usesPlayerClock ? clock.ticks() : nil
+        playback.startPlayback()
+        // Ending an unfinished stream takes the normal timeout path below.
+        // Custom clocks own their timeline, including any simulated stalls.
+        let watchdog = usesPlayerClock ? playback.watchForStall(timeout: Self.stallTimeout) {
+            clock.stop()
+        } : nil
+        defer { watchdog?.cancel() }
 
         /// Wall-clock moment the playhead last moved, so a dead stream is
         /// abandoned instead of hanging the break.
@@ -233,11 +275,11 @@ extension VASTAdSession {
         /// engine — a stall.
         var failure: VASTError?
 
-        for await tick in clock.ticks() {
-            guard var current = activeEngine else { break }
+        for await tick in playerTicks ?? clock.ticks() {
+            guard !Task.isCancelled, let activeEngine, !activeEngine.isFinished else { break }
+            var current = activeEngine
             lastTick = tick
             let beacons = current.advance(to: tick)
-            activeEngine = current
             engine = current
 
             // Never awaited. A beacon is a request to somebody else's server:
@@ -245,12 +287,15 @@ extension VASTAdSession {
             // the playback loop dead — the countdown freezes, the skip control
             // never unlocks, and the ad can never end. Tracking is best-effort by
             // design, so it is dispatched and forgotten.
-            send(beacons)
+            publish(current, beacons: beacons)
+            guard !Task.isCancelled, !playback.isAborted else { break }
             update(with: tick, ad: ad)
+            if current.isFinished { break }
             // Covers the case where the system stopped playback and the
             // activation notification arrived before this loop was listening.
             playback.resumeIfNeeded()
 
+            if usesPlayerClock { continue }
             if tick.adTime > lastPosition + 0.01 {
                 lastPosition = tick.adTime
                 lastAdvance = tick.wallClock
@@ -262,33 +307,26 @@ extension VASTAdSession {
                 lastAdvance = tick.wallClock
             } else if playback.wantsPlayback,
                       tick.wallClock - lastAdvance > Self.stallTimeout {
-                // A creative already watched through counts as complete — the
-                // engine says so — and anything else is a 402: the host hears it
-                // whether or not the response gave an `<Error>` URI to tell, and
-                // it is the outcome. The engine finishes the creative by failing
-                // it, so without `failure` the outcome fell through to 405, for an
-                // ad everyone had been told was a 402.
-                let watchedThrough = current.duration > 0
-                    && current.watched >= current.duration * VASTTrackingEngine.completionThreshold
-                send(current.playbackDidStall())
-                activeEngine = current
-                engine = current
-                if !watchedThrough {
-                    failure = .mediaFileTimeout
-                    delegate?.session(self, didFail: .mediaFileTimeout, for: ad)
-                }
+                let timedOut = current.playbackDidStall()
+                publish(current, beacons: timedOut)
+                failure = .mediaFileTimeout
+                delegate?.session(self, didFail: .mediaFileTimeout, for: ad)
                 break
             }
-
-            if current.isFinished { break }
         }
         clock.stop()
 
-        let outcome: Outcome = outcomeFor(engine, failure: failure)
-        skipRequested = false
-        // Exactly once per `begin`, whatever the outcome: a measurement session
-        // left open counts against the vendor, not against us.
-        measurement?.finish()
+        // End-of-item and skip can arrive between ticks. Always consult
+        // the engine those callbacks updated rather than the last tick copy.
+        engine = activeEngine ?? engine
+        if !engine.isFinished, !Task.isCancelled, !playback.isAborted {
+            let timeout = engine.fail(.mediaFileTimeout)
+            publish(engine, beacons: timeout)
+            failure = .mediaFileTimeout
+            if usesPlayerClock { delegate?.session(self, didFail: .mediaFileTimeout, for: ad) }
+        }
+        let outcome = outcomeFor(engine, failure: failure)
+        finishMeasurement(run)
         delegate?.session(self, didFinish: ad, outcome: outcome)
         return outcome
     }
@@ -304,9 +342,7 @@ extension VASTAdSession {
         if skipRequested { return .skipped }
         if let failure { return .failed(failure) }
         guard engine.isFinished else { return .failed(.mediaFileTimeout) }
-        return engine.watched >= engine.duration * VASTTrackingEngine.completionThreshold
-            ? .completed
-            : .failed(.mediaFileDisplayProblem)
+        return engine.didComplete ? .completed : .failed(.mediaFileDisplayProblem)
     }
 
     private func fail(
@@ -314,7 +350,8 @@ extension VASTAdSession {
         ad: VASTAd,
         engine: inout VASTTrackingEngine
     ) -> Outcome {
-        send(engine.fail(error))
+        let beacons = engine.fail(error)
+        publish(engine, beacons: beacons)
         delegate?.session(self, didFail: error, for: ad)
         return .failed(error)
     }
@@ -327,34 +364,14 @@ extension VASTAdSession {
     /// as the literal text `[ERRORCODE]`.
     func send(_ beacons: [VASTBeacon]) {
         guard !beacons.isEmpty else { return }
-        notifyMeasurement(of: beacons)
         notifyDelegate(of: beacons)
         let expanded = beacons.map(expandMacros)
         let transport = transport
         Task.detached { await transport.fire(expanded) }
     }
 
-    /// Measurement is driven from the beacons rather than from separate call
-    /// sites, so what a vendor observes is the same sequence, in the same order,
-    /// that the ad server is told about. Two sources of truth here would drift,
-    /// and the discrepancy would land in someone's viewability report.
-    private func notifyMeasurement(of beacons: [VASTBeacon]) {
-        guard let measurement else { return }
-        var last: VASTMeasurementEvent?
-        for beacon in beacons {
-            guard let event = Self.measurementEvent(for: beacon.kind, isMuted: lastTick?.isMuted ?? false, duration: activeEngine?.duration ?? 0) else { continue }
-            // One `<Impression>` element per vendor is normal; one impression is
-            // what happened.
-            if event == last { continue }
-            last = event
-            measurement.record(event)
-        }
-    }
-
-    /// The delegate hears the same sequence, in the same order, and for the
-    /// same reason measurement does: a second set of call sites would drift
-    /// from the beacons, and then a host's own analytics would disagree with
-    /// the ad server's.
+    /// Preserve the legacy beacon delegate. Only the measurement adapter
+    /// receives semantic events when an XML tracking URL is absent.
     private func notifyDelegate(of beacons: [VASTBeacon]) {
         guard let delegate else { return }
         var last: VASTBeacon.Kind?
@@ -366,39 +383,8 @@ extension VASTAdSession {
         }
     }
 
-    private static func measurementEvent(
-        for kind: VASTBeacon.Kind,
-        isMuted: Bool,
-        duration: TimeInterval
-    ) -> VASTMeasurementEvent? {
-        switch kind {
-        case .impression:
-            return .impression
-        case .progress(let offset):
-            return .progress(offset)
-        case .clickTracking:
-            return .clicked
-        case .error(let error):
-            return .failed(error)
-        case .customClick:
-            return .clicked
-        case .verificationNotExecuted, .viewUndetermined:
-            // Both are only fired when nothing is measuring, so nobody is
-            // listening for them.
-            return nil
-        case .tracking(let event):
-            switch event {
-            case .start: return .start(duration: duration, isMuted: isMuted)
-            case .firstQuartile, .midpoint, .thirdQuartile, .complete: return .quartile(event)
-            case .pause: return .pause
-            case .resume: return .resume
-            case .skip: return .skipped
-            default: return nil
-            }
-        }
-    }
-
     private func expandMacros(_ beacon: VASTBeacon) -> VASTBeacon {
+        let capabilities = measurementCapabilities
         var context = VASTMacroExpander.Context(
             adPlayhead: lastTick?.adTime,
             assetURI: currentMediaFile?.url,
@@ -408,14 +394,12 @@ extension VASTAdSession {
             playerSize: surfacePixelSize,
             isMuted: lastTick?.isMuted,
             appBundle: Bundle.main.bundleIdentifier,
-            // Answerable now that <AdVerifications> is parsed: before, this went
-            // out as "unknown" even when the response named its vendors.
-            verificationVendors: currentAd?.adVerifications.compactMap(\.vendor) ?? [],
-            omidPartner: measurement?.omidPartner,
+            verificationVendors: capabilities.vendors,
+            omidPartner: capabilities.partner,
             host: configuration.macroValues,
             mediaMIMEType: currentMediaFile?.mimeType,
             transactionID: transactionID,
-            executesOMID: measurement != nil
+            executesOMID: capabilities.partner != nil
         )
         // Only an error beacon carries a code, and it is the code for *this*
         // failure — not the last one the session happened to see. `[REASON]`
@@ -442,7 +426,7 @@ extension VASTAdSession {
     /// where the SDK was never handed a surface, because a guess here is a
     /// viewability signal the SDK has no business inventing.
     private var surfacePixelSize: (width: Int, height: Int)? {
-        guard let surface = attachedSurface, surface.bounds.width > 1, surface.bounds.height > 1
+        guard let surface = videoView ?? attachedSurface, surface.bounds.width > 1, surface.bounds.height > 1
         else { return nil }
         let scale = Self.surfaceScale(of: surface)
         return (Int(surface.bounds.width * scale), Int(surface.bounds.height * scale))
@@ -480,7 +464,7 @@ extension VASTAdSession {
     /// Falls back to the screen, because a SwiftUI host composes the surface
     /// itself and this session may never have been handed one.
     private func playbackCapabilities() -> VASTMediaFileSelector.Capabilities {
-        if let surface = attachedSurface, surface.bounds.width > 1, surface.bounds.height > 1 {
+        if let surface = videoView ?? attachedSurface, surface.bounds.width > 1, surface.bounds.height > 1 {
             let scale = Self.surfaceScale(of: surface)
             return VASTMediaFileSelector.Capabilities(
                 width: Int(surface.bounds.width * scale),
@@ -490,7 +474,7 @@ extension VASTAdSession {
         return Self.screenCapabilities()
     }
 
-    private static func surfaceScale(of surface: VASTAdSurfaceView) -> CGFloat {
+    private static func surfaceScale(of surface: PlatformView) -> CGFloat {
         #if os(macOS)
         surface.window?.backingScaleFactor ?? 2
         #else
