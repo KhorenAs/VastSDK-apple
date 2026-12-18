@@ -139,6 +139,11 @@ final class VASTPictureInPictureTests: XCTestCase {
 
     // MARK: - Outside a break
 
+    func testLegacyConfigurationReceivesDefaultMediaSelection() {
+        let session = VASTAdSession(player: AVPlayer(), configuration: LegacyConfiguration())
+        XCTAssertEqual(session.configuration.mediaSelectionPolicy, .init())
+    }
+
     /// Between breaks the window is the host's. Closing one the SDK has no ad in
     /// would be taking a feature away from an app that is not showing an ad.
     func testWindowIsLeftAloneWhenNoAdIsPlaying() {

@@ -24,7 +24,7 @@ final class VASTPlaybackController {
 
     /// How long a creative may take to become playable before it is written off.
     /// Generous, because a cold CDN edge on a slow connection is not a failure.
-    static let readinessTimeout: TimeInterval = 8
+    nonisolated static let readinessTimeout: TimeInterval = 8
 
     private let player: AVPlayer
 
@@ -108,12 +108,75 @@ final class VASTPlaybackController {
         Task { _ = try? await asset.load(.isPlayable, .duration) }
     }
 
-    /// Prepares one creative. Playback starts after measurement is attached.
-    ///
-    /// - Returns: the item the ad plays on, so the caller can build a clock bound
-    ///   to it.
+    /// The latest transfer rate observed by AVPlayer on this break or its
+    /// interrupted content. Encoded media bitrate is not a throughput sample.
+    var observedBandwidth: Int? {
+        for item in [player.currentItem, hostItem].compactMap({ $0 }) {
+            guard let events = item.accessLog()?.events else { continue }
+            for event in events.reversed() {
+                if let kbps = Self.observedKbps(event.observedBitrate) { return kbps }
+            }
+        }
+        return nil
+    }
+
+    static func observedKbps(_ bitsPerSecond: Double) -> Int? {
+        guard bitsPerSecond.isFinite, bitsPerSecond > 0 else { return nil }
+        return Int(exactly: max(1, (bitsPerSecond / 1_000).rounded(.down)))
+    }
+
+    /// One active-time budget per creative. Leave time for remaining alternatives
+    /// on a stall. A quick rejection carries its unused time to the next URL.
+    struct ReadinessBudget {
+        private(set) var remaining = VASTPlaybackController.readinessTimeout
+        private(set) var allowance: TimeInterval = 0
+
+        mutating func beginAttempt(attemptsLeft: Int) {
+            allowance = remaining / Double(max(1, attemptsLeft))
+        }
+
+        mutating func spend(_ elapsed: TimeInterval) {
+            remaining = max(0, remaining - elapsed)
+            allowance = max(0, allowance - elapsed)
+        }
+    }
+
     func begin(mediaFile: VASTAd.MediaFile) async throws -> AVPlayerItem {
-        guard !isAborted else { throw VASTError.mediaFileTimeout }
+        try await begin(candidates: [mediaFile], policy: .init(), capabilities: .init(width: 0, height: 0)) { _ in }
+    }
+
+    /// Only readiness failures advance to another URL. By the time the caller
+    /// publishes loaded, arms tracking or starts playback, the choice is final.
+    func begin(
+        candidates: [VASTAd.MediaFile],
+        policy: VASTMediaSelectionPolicy,
+        capabilities: VASTMediaFileSelector.Capabilities,
+        onAttempt: (VASTAd.MediaFile) -> Void
+    ) async throws -> AVPlayerItem {
+        guard !candidates.isEmpty else { throw VASTError.noSupportedMediaFile }
+        var budget = ReadinessBudget()
+        for (index, file) in candidates.enumerated() {
+            guard !isAborted, !Task.isCancelled, budget.remaining > 0 else { throw VASTError.mediaFileTimeout }
+            budget.beginAttempt(attemptsLeft: candidates.count - index)
+            let start = DispatchTime.now().uptimeNanoseconds
+            onAttempt(file)
+            let item = prepareItem(file, policy: policy, capabilities: capabilities)
+            budget.spend(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9)
+            do {
+                try await waitUntilPlayable(item, budget: &budget)
+                return item
+            } catch {
+                guard !isAborted, !Task.isCancelled, index + 1 < candidates.count else { throw error }
+            }
+        }
+        throw VASTError.mediaFileTimeout
+    }
+
+    private func prepareItem(
+        _ mediaFile: VASTAd.MediaFile,
+        policy: VASTMediaSelectionPolicy,
+        capabilities: VASTMediaFileSelector.Capabilities
+    ) -> AVPlayerItem {
         // An activation or interruption callback can arrive while waiting for
         // readiness. Keep it from starting the item before its observers exist.
         wantsPlayback = false
@@ -129,10 +192,25 @@ final class VASTPlaybackController {
         // length of the break would hold every creative's memory with it.
         let asset = warmed.removeValue(forKey: mediaFile.url) ?? AVURLAsset(url: mediaFile.url)
         let item = AVPlayerItem(asset: asset)
+        if mediaFile.isHLS {
+            Self.applyStreamingLimits(to: item, policy: policy, capabilities: capabilities)
+        }
         player.pause()
         player.replaceCurrentItem(with: item)
-        try await waitUntilPlayable(item)
         return item
+    }
+
+    static func applyStreamingLimits(
+        to item: AVPlayerItem,
+        policy: VASTMediaSelectionPolicy,
+        capabilities: VASTMediaFileSelector.Capabilities
+    ) {
+        if let limit = policy.bitrateLimit(on: capabilities) {
+            item.preferredPeakBitRate = Double(limit) * 1_000
+        }
+        if let size = policy.resolutionLimit(on: capabilities) {
+            item.preferredMaximumResolution = CGSize(width: size.width, height: size.height)
+        }
     }
 
     /// Waits for the item to become playable, or gives up.
@@ -142,9 +220,7 @@ final class VASTPlaybackController {
     /// async sequence is subscribed, the transition is simply never delivered and
     /// the whole ad break stops with the creative never appearing. Polling cannot
     /// miss an edge, and the deadline means it cannot hang either.
-    private func waitUntilPlayable(_ item: AVPlayerItem) async throws {
-        var remaining = Self.readinessTimeout
-
+    private func waitUntilPlayable(_ item: AVPlayerItem, budget: inout ReadinessBudget) async throws {
         while true {
             switch item.status {
             case .readyToPlay:
@@ -154,9 +230,13 @@ final class VASTPlaybackController {
             default:
                 // Time spent in the background does not count against the
                 // deadline; the item simply is not being decoded then.
-                guard remaining > 0 else { throw VASTError.mediaFileTimeout }
-                try? await Task.sleep(nanoseconds: 50_000_000)
-                if !isSuspendedBySystem { remaining -= 0.05 }
+                guard budget.allowance > 0 else { throw VASTError.mediaFileTimeout }
+                let start = DispatchTime.now().uptimeNanoseconds
+                let suspended = isSuspendedBySystem
+                try? await Task.sleep(nanoseconds: UInt64(min(0.05, budget.allowance) * 1e9))
+                if !suspended && !isSuspendedBySystem {
+                    budget.spend(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9)
+                }
             }
             if Task.isCancelled || isAborted { throw VASTError.mediaFileTimeout }
         }
@@ -257,7 +337,9 @@ final class VASTPlaybackController {
     }
 
     private func noteTimeControl(_ status: AVPlayer.TimeControlStatus) {
-        guard wantsPlayback, !isAborted else { return }
+        // The actor hop may outlive an item swap or a host pause. A stale
+        // playing notification must never reverse a more recent pause.
+        guard wantsPlayback, !isAborted, player.timeControlStatus == status else { return }
         switch status {
         case .playing:
             didObservePlaybackChange?(true)

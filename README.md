@@ -12,7 +12,7 @@ for it. What an older tag does not get is whatever the table below marks `❌`,
 VPAID first among them.
 
 ```swift
-.package(url: "https://github.com/KhorenAs/VastSDK-apple.git", from: "2.0.0")
+.package(url: "https://github.com/KhorenAs/VastSDK-apple.git", from: "2.1.0")
 ```
 
 Then depend on `VASTKit` (player and ad UI) or on `VASTCore` alone — parsing,
@@ -70,6 +70,71 @@ On tvOS there is no pointer, so `clickPresentation = .surface` cannot work — a
 transparent layer takes no focus. The session says so through the delegate
 instead of drawing something inert; a tvOS host uses `.host` with a focusable
 control of its own, or `.disabled`.
+
+### Media quality and startup fallback
+
+The session chooses a rendition when each linear ad is ready to start. For a
+custom player, register the video view and layer before playback, even without
+a measurement adapter. The layer's bounds take precedence over the view. The SDK
+converts points to pixels at the display scale and uses the screen as a last
+resort for selection. Preloading a pod member leaves the final choice open.
+
+```swift
+import VASTKit
+
+let policy = VASTMediaSelectionPolicy(
+    preferAdaptiveStreaming: true,
+    automaticBandwidthDetection: true,
+    maximumBitrate: 3_000,  // decimal kbps
+    maximumResolution: .init(width: 1280, height: 720),
+    enableFallback: true,
+    maximumFallbackAttempts: 2,
+    dataSaver: .auto
+)
+let configuration = VASTAdSession.Configuration().withMediaSelectionPolicy(policy)
+let session = VASTAdSession(player: myPlayer, configuration: configuration)
+session.setMeasurementView(playerView, playerLayer: playerLayer)
+```
+
+Both maximums default to `nil`. The example adds a 3 Mbps and 720p limit.
+The other values shown are the defaults. `withMediaSelectionPolicy(_:)`
+returns a copy. You can also set `configuration.mediaSelectionPolicy` on a
+mutable configuration or provide it through `VASTAdSession.iConfiguration`.
+Existing configurations receive the default policy automatically.
+
+In VASTCore, `VASTMediaFileSelector().select(from:capabilities:)` chooses the
+first eligible file under the default policy. For a custom policy, call
+`candidates(from:capabilities:policy:)` on the selector. The returned list
+contains the first choice and its permitted retries. An empty list means
+no file met the requirements.
+
+- HLS comes first, then MP4 and other supported files. Setting
+  `preferAdaptiveStreaming` to `false` puts files ahead of HLS. Explicit
+  unsupported codec declarations are skipped. AVPlayer validates the actual
+  content. The selector considers aspect fit, pixel dimensions, HTTPS and
+  bitrate, preserving document order on ties.
+- Automatic bandwidth detection uses 80% of the latest usable observed
+  throughput from the player's access log as a soft target for file selection.
+  Without a sample, the SDK ranks by the other signals. It sends no probe.
+  HLS adapts through AVPlayer.
+- `dataSaver` follows Low Data Mode in `.auto`. Use `.on` or `.off` to override
+  it. It favours up to 1,500 kbps and 854 × 480 pixels (480 × 854 in portrait).
+  A larger file can still play when it is the only option.
+- Positive explicit limits exclude fixed files with known higher values.
+  Missing metadata stays eligible. An HLS master can offer smaller variants, so
+  the session applies the limits to the ad item using AVPlayer's
+  `preferredPeakBitRate` and `preferredMaximumResolution`. These are player
+  preferences and cannot guarantee a particular variant.
+- By default, failed or stalled preparation can try two more distinct URLs
+  from the same creative. When HLS fails and a distinct MP4 is available,
+  the best matching MP4 gets the first retry, even with multiple playlists.
+  All attempts share eight seconds of active readiness time. Set
+  `enableFallback` to `false` or `maximumFallbackAttempts` to zero for one
+  attempt. Retries end when `AVPlayerItem.status` reaches `.readyToPlay`,
+  even if the first frame has yet to appear. A successful fallback produces
+  one measurement run and one set of playback events. If every attempt fails,
+  the session reports one creative error before applying its usual pod
+  substitution rules.
 
 ### Knowing what was reported
 
@@ -424,6 +489,20 @@ has been pushed — the edit is what keeps a wrong version from shipping.
 
 MIT — see [LICENSE](LICENSE).
 
+## 2.1.0 media selection and startup fallback
+
+- Choose HLS or a fixed file using the player size, observed bandwidth,
+  Low Data Mode and optional bitrate and resolution limits. See
+  [Media quality and startup fallback](#media-quality-and-startup-fallback).
+- Retry distinct URLs from the same creative during preparation while keeping
+  a single measurement run. The SDK sends playback events for the chosen item.
+- Keep existing 2.0.0 configuration, capabilities and selector function
+  references. No migration is required for those call sites.
+- On tvOS the SDK now detects an empty custom skip label even when the
+  system draws a focusable frame. Visible labels retain the full hit area.
+- The VASTKit privacy manifest declares use of system uptime for elapsed-time
+  measurement under [Apple reason 35F9.1](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitype).
+
 ## 2.0.0 measurement and playback
 
 - Observe each playback event once per transition, even for a tag with no tracking URLs.
@@ -455,7 +534,7 @@ The defects the web and Android ports found are fixed here too.
   ad blocker or a DNS filter makes of every tracker it knows — had the whole
   backlog sent again with every new beacon.
 
-The SDK and client macros report `1.8.4`.
+That release reported `1.8.4` through the client macros.
 
 ## 1.8.3: Swift 6.1 test compatibility
 

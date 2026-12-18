@@ -619,3 +619,170 @@ extension VASTPlaybackLoopTests {
         XCTAssertFalse(adapter.events.contains(.complete))
     }
 }
+
+// MARK: - Media selection and readiness
+
+extension VASTPlaybackLoopTests {
+    /// Build a tiny H.264 file in the temporary directory. Two frames ten
+    /// seconds apart keep the item alive for scripted playback on every host.
+    private func writeVideo(to url: URL) async throws {
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 64, AVVideoHeightKey: 64,
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: nil)
+        writer.add(input)
+        guard writer.startWriting() else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+        writer.startSession(atSourceTime: .zero)
+
+        var buffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_32BGRA, nil, &buffer)
+        XCTAssertEqual(status, kCVReturnSuccess)
+        let frame = try XCTUnwrap(buffer)
+        CVPixelBufferLockBaseAddress(frame, [])
+        memset(CVPixelBufferGetBaseAddress(frame), 0x7f, CVPixelBufferGetDataSize(frame))
+        CVPixelBufferUnlockBaseAddress(frame, [])
+        for seconds in [0, 10] {
+            let ready = await Self.waitUntil { input.isReadyForMoreMediaData }
+            guard ready, adaptor.append(frame, withPresentationTime: CMTime(seconds: Double(seconds), preferredTimescale: 30))
+            else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+        }
+        input.markAsFinished()
+        await withCheckedContinuation { continuation in writer.finishWriting { continuation.resume() } }
+        guard writer.status == .completed else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+    }
+
+    @available(iOS 16, tvOS 16, *)
+    nonisolated private static func decodedWidth(at url: URL) async throws -> Int {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        let frame = try await generator.image(at: .zero)
+        return frame.image.width
+    }
+
+    /// Missing local URLs exercise AVPlayerItem.status without a network dependency.
+    private func responseWithBrokenAlternatives() -> String {
+        let missing = creative.appendingPathExtension("missing").absoluteString
+        return response().replacingOccurrences(of: "<MediaFiles>", with: """
+            <MediaFiles>
+              <MediaFile type="application/x-mpegURL" delivery="streaming">\(missing).m3u8</MediaFile>
+              <MediaFile type="video/mp4">\(missing).mp4</MediaFile>
+            """)
+    }
+
+    func testBrokenHLSAndFirstMP4FallThroughWithOneMeasurementRun() async throws {
+        try FileManager.default.removeItem(at: creative)
+        creative = creative.deletingPathExtension().appendingPathExtension("mp4")
+        try await writeVideo(to: creative)
+        let adapter = MeasurementObserver()
+        let transport = RecordingTransport()
+        let recorder = CancellationRecorder()
+        let player = AVPlayer()
+        let session = makeSession(player: player, clock: ScriptedClock(script: Self.wholeCreative), transport: transport)
+        session.measurement = adapter
+        session.delegate = recorder
+        try await session.load(xml: responseWithBrokenAlternatives())
+        let outcome = await session.play()
+        XCTAssertEqual(outcome, .completed)
+        XCTAssertEqual((player.currentItem?.asset as? AVURLAsset)?.url, creative)
+        let asset = try XCTUnwrap(player.currentItem?.asset)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        XCTAssertEqual(tracks.count, 1)
+        if #available(iOS 16, tvOS 16, *) {
+            let width = try await Self.decodedWidth(at: creative)
+            XCTAssertEqual(width, 64)
+        }
+        XCTAssertTrue(recorder.failures.isEmpty)
+        XCTAssertEqual(adapter.contexts.count, 1)
+        XCTAssertEqual(adapter.endings, [[.loaded, .impression, .start(duration: 20, volume: 1),
+                                          .firstQuartile, .midpoint, .thirdQuartile, .complete]])
+        let fired = await recorded(from: transport, atLeast: 7).map(Self.label)
+        XCTAssertEqual(fired.count, 7)
+        XCTAssertEqual(Set(fired), ["impression", "creativeView", "start", "firstQuartile",
+                                    "midpoint", "thirdQuartile", "complete"])
+    }
+
+    func testDisabledAndExhaustedFallbackReportOnlyTheFinalFailure() async throws {
+        for enabled in [false, true] {
+            let adapter = MeasurementObserver()
+            let transport = RecordingTransport()
+            let recorder = CancellationRecorder()
+            let player = AVPlayer()
+            let session = VASTAdSession(player: player, configuration: VASTAdSession.Configuration(
+                restoresPlayerItem: false, clock: ScriptedClock(script: Self.wholeCreative), transport: transport
+            ).withMediaSelectionPolicy(.init(enableFallback: enabled, maximumFallbackAttempts: 1)))
+            session.measurement = adapter
+            session.delegate = recorder
+            try await session.load(xml: responseWithBrokenAlternatives())
+            let outcome = await session.play()
+            guard case .failed(let failure) = outcome else { return XCTFail("Unexpected successful playback") }
+            XCTAssertEqual((player.currentItem?.asset as? AVURLAsset)?.url.pathExtension, enabled ? "mp4" : "m3u8")
+            XCTAssertEqual(adapter.contexts.count, 1)
+            XCTAssertEqual(adapter.endings.count, 1)
+            XCTAssertFalse(adapter.events.contains(.impression))
+            XCTAssertEqual(recorder.failures, [failure])
+            let fired = await recorded(from: transport, atLeast: 1).map(\.kind)
+            XCTAssertEqual(fired, [.error(failure)])
+        }
+    }
+
+    func testReadyItemIsNeverRetriedAfterPlaybackStarts() async throws {
+        let transport = RecordingTransport()
+        let player = AVPlayer()
+        let session = makeSession(player: player, clock: ScriptedClock(script: []), transport: transport)
+        let xml = response().replacingOccurrences(of: "</MediaFiles>", with: """
+            <MediaFile type="video/mp4">\(creative.deletingPathExtension().absoluteString).mp4</MediaFile>
+            </MediaFiles>
+            """)
+        try await session.load(xml: xml)
+        let outcome = await session.play()
+        XCTAssertEqual(outcome, .failed(.mediaFileTimeout))
+        XCTAssertEqual((player.currentItem?.asset as? AVURLAsset)?.url, creative)
+    }
+
+    func testSharedStartupTimeIsCarriedForwardInsteadOfReset() {
+        var budget = VASTPlaybackController.ReadinessBudget()
+        budget.beginAttempt(attemptsLeft: 3)
+        XCTAssertEqual(budget.allowance, 8.0 / 3, accuracy: 0.001)
+        budget.spend(0.5)
+        budget.beginAttempt(attemptsLeft: 2)
+        XCTAssertEqual(budget.allowance, 3.75)
+        budget.spend(3.75)
+        budget.beginAttempt(attemptsLeft: 1)
+        XCTAssertEqual(budget.allowance, 3.75)
+        budget.spend(4)
+        XCTAssertEqual(budget.remaining, 0)
+        XCTAssertEqual(budget.allowance, 0)
+    }
+
+    func testHLSPeakLimitsUseBpsAndPhysicalPortraitPixels() {
+        let item = AVPlayerItem(url: creative)
+        var capabilities = VASTMediaFileSelector.Capabilities(width: 1080, height: 1920)
+        capabilities.isConstrained = true
+        VASTPlaybackController.applyStreamingLimits(
+            to: item,
+            policy: .init(maximumBitrate: 1_200, maximumResolution: .init(width: 1080, height: 1920)),
+            capabilities: capabilities
+        )
+        XCTAssertEqual(item.preferredPeakBitRate, 1_200_000)
+        XCTAssertEqual(item.preferredMaximumResolution, CGSize(width: 480, height: 854))
+        XCTAssertNil(VASTPlaybackController.observedKbps(.nan))
+        XCTAssertNil(VASTPlaybackController.observedKbps(.infinity))
+        XCTAssertNil(VASTPlaybackController.observedKbps(-1))
+        XCTAssertEqual(VASTPlaybackController.observedKbps(2_405_987), 2_405)
+    }
+
+    func testActualPlayerLayerBeatsViewAndIsReadAfterResizing() {
+        let session = makeSession(clock: ScriptedClock(script: []), transport: RecordingTransport())
+        let view = PlatformView(frame: CGRect(x: 0, y: 0, width: 640, height: 360))
+        let layer = AVPlayerLayer()
+        session.setMeasurementView(view, playerLayer: layer)
+        let viewSize = session.surfacePixelSize
+        XCTAssertNotNil(viewSize)
+        layer.bounds = CGRect(x: 0, y: 0, width: 320, height: 180)
+        XCTAssertEqual(session.surfacePixelSize?.width, viewSize.map { $0.width / 2 })
+        layer.bounds = CGRect(x: 0, y: 0, width: 160, height: 90)
+        XCTAssertEqual(session.surfacePixelSize?.height, viewSize.map { $0.height / 4 })
+        session.setMeasurementView(nil)
+        XCTAssertNil(session.surfacePixelSize)
+    }
+}

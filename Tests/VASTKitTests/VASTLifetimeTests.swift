@@ -257,7 +257,7 @@ extension VASTLifetimeTests {
 
         try? await Task.sleep(nanoseconds: 600_000_000)
         for (index, player) in players.enumerated() {
-            XCTAssertNil(player(), "player \(index) is still alive")
+            assertReleased(player(), "player \(index) is still alive")
         }
     }
 }

@@ -362,6 +362,7 @@ public final class VASTAdSession: ObservableObject {
     public init(player: AVPlayer, configuration: any iConfiguration = Configuration()) {
         self.player = player
         self.configuration = configuration
+        if configuration.mediaSelectionPolicy.dataSaver == .auto { _ = Self.networkPath }
         self.transport = configuration.transport ?? VASTURLSessionTransport()
         self.resourceLoader = configuration.loader ?? VASTURLSessionLoader()
     }

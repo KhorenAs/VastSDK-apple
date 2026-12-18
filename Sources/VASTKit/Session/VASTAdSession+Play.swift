@@ -5,6 +5,8 @@
 
 import Foundation
 import AVFoundation
+import Network
+import VideoToolbox
 import VASTCore
 
 #if os(macOS)
@@ -129,10 +131,11 @@ extension VASTAdSession {
         using playback: VASTPlaybackController
     ) {
         guard let upcoming = scheduler.peek() else { return }
-        guard let file = try? VASTMediaFileSelector().select(
+        guard let file = VASTMediaFileSelector().candidates(
             from: upcoming.linear.mediaFiles,
-            capabilities: playbackCapabilities()
-        ) else { return }
+            capabilities: playbackCapabilities(using: playback),
+            policy: configuration.mediaSelectionPolicy
+        ).first else { return }
         playback.prepare(mediaFile: file)
     }
 
@@ -140,6 +143,7 @@ extension VASTAdSession {
 
     private func playOne(_ ad: VASTAd, using playback: VASTPlaybackController) async -> Outcome {
         currentAd = ad
+        currentMediaFile = nil
         resetComplianceReports()
         canSkip = false
         timeUntilSkip = ad.linear.resolvedSkipOffset()
@@ -170,21 +174,18 @@ extension VASTAdSession {
             return fail(.trafficking, ad: ad, engine: &engine)
         }
 
-        let file: VASTAd.MediaFile
-        do {
-            file = try VASTMediaFileSelector().select(
-                from: ad.linear.mediaFiles,
-                capabilities: playbackCapabilities()
-            )
-        } catch {
-            return fail(.noSupportedMediaFile, ad: ad, engine: &engine)
-        }
-
-        currentMediaFile = file
-
+        // Re-rank at playback. The surface or network may have changed since
+        // warming. All startup attempts belong to this one measurement run.
+        let policy = configuration.mediaSelectionPolicy
+        let capabilities = playbackCapabilities(using: playback)
+        let candidates = VASTMediaFileSelector().candidates(
+            from: ad.linear.mediaFiles, capabilities: capabilities, policy: policy
+        )
         let item: AVPlayerItem
         do {
-            item = try await playback.begin(mediaFile: file)
+            item = try await playback.begin(candidates: candidates, policy: policy, capabilities: capabilities) {
+                currentMediaFile = $0
+            }
         } catch {
             // The readiness wait also exits on stop, replacement or cancellation.
             // In that case no creative failed and the ad server is owed no error.
@@ -425,11 +426,17 @@ extension VASTAdSession {
     /// sees it — which is the number an exchange is actually asking for. `nil`
     /// where the SDK was never handed a surface, because a guess here is a
     /// viewability signal the SDK has no business inventing.
-    private var surfacePixelSize: (width: Int, height: Int)? {
-        guard let surface = videoView ?? attachedSurface, surface.bounds.width > 1, surface.bounds.height > 1
-        else { return nil }
-        let scale = Self.surfaceScale(of: surface)
-        return (Int(surface.bounds.width * scale), Int(surface.bounds.height * scale))
+    var surfacePixelSize: (width: Int, height: Int)? {
+        let surface = videoView ?? attachedSurface
+        let scale = surface.map(Self.surfaceScale) ?? videoLayer?.contentsScale ?? 1
+        for bounds in [videoLayer?.bounds, videoView?.bounds, attachedSurface?.bounds].compactMap({ $0 }) {
+            guard bounds.width > 1, bounds.height > 1,
+                  let width = Int(exactly: (bounds.width * scale).rounded()),
+                  let height = Int(exactly: (bounds.height * scale).rounded()),
+                  width > 0, height > 0 else { continue }
+            return (width, height)
+        }
+        return nil
     }
 
     /// Publishes the state SwiftUI and the delegate render from.
@@ -452,26 +459,37 @@ extension VASTAdSession {
         }
     }
 
-    /// The surface the creative will actually be shown on, used to rank media
-    /// files.
-    ///
-    /// The ad surface is the player area, so asking it is asking the right thing.
-    /// The whole screen was the wrong question twice over: an inline player a
-    /// third of the screen high was handed 4K renditions it could not show and
-    /// paid for the bandwidth anyway, and under multi-window or an external
-    /// display the screen it named was not the one the ad was on.
-    ///
-    /// Falls back to the screen, because a SwiftUI host composes the surface
-    /// itself and this session may never have been handed one.
-    private func playbackCapabilities() -> VASTMediaFileSelector.Capabilities {
-        if let surface = videoView ?? attachedSurface, surface.bounds.width > 1, surface.bounds.height > 1 {
-            let scale = Self.surfaceScale(of: surface)
-            return VASTMediaFileSelector.Capabilities(
-                width: Int(surface.bounds.width * scale),
-                height: Int(surface.bounds.height * scale)
-            )
+    /// Start the passive monitor at session creation so a path is normally
+    /// available by playback. Unknown paths impose no data-saving preference.
+    static let networkPath: NWPathMonitor = {
+        let monitor = NWPathMonitor()
+        monitor.start(queue: DispatchQueue(label: "VASTKit.networkPath"))
+        return monitor
+    }()
+
+    private static let playbackCodecs: Set<String> = {
+        var codecs = VASTMediaFileSelector.Capabilities.standardCodecs
+        if VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) {
+            codecs.formUnion(["hevc", "h265", "hev1", "hvc1"])
         }
-        return Self.screenCapabilities()
+        if VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) {
+            codecs.formUnion(["av01", "av1"])
+        }
+        return codecs
+    }()
+
+    private func playbackCapabilities(using playback: VASTPlaybackController) -> VASTMediaFileSelector.Capabilities {
+        var result = surfacePixelSize.map {
+            VASTMediaFileSelector.Capabilities(width: $0.width, height: $0.height)
+        } ?? Self.screenCapabilities()
+        result.supportedCodecs = Self.playbackCodecs
+        if configuration.mediaSelectionPolicy.automaticBandwidthDetection {
+            result.observedBandwidth = playback.observedBandwidth
+        }
+        if configuration.mediaSelectionPolicy.dataSaver == .auto {
+            result.isConstrained = Self.networkPath.currentPath.isConstrained
+        }
+        return result
     }
 
     private static func surfaceScale(of surface: PlatformView) -> CGFloat {
@@ -484,8 +502,10 @@ extension VASTAdSession {
 
     private static func screenCapabilities() -> VASTMediaFileSelector.Capabilities {
         #if os(macOS)
-        let size = NSScreen.main?.frame.size ?? CGSize(width: 1280, height: 720)
-        return VASTMediaFileSelector.Capabilities(width: Int(size.width), height: Int(size.height))
+        let screen = NSScreen.main
+        let size = screen?.frame.size ?? CGSize(width: 1280, height: 720)
+        let scale = screen?.backingScaleFactor ?? 1
+        return VASTMediaFileSelector.Capabilities(width: Int(size.width * scale), height: Int(size.height * scale))
         #else
         let screen = UIScreen.main
         return VASTMediaFileSelector.Capabilities(

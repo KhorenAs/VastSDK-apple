@@ -6,6 +6,8 @@
 import Foundation
 import VASTCore
 
+public typealias VASTMediaSelectionPolicy = VASTCore.VASTMediaSelectionPolicy
+
 public extension VASTAdSession {
 
     /// Everything a host may swap out. Supplying your own type lets the whole
@@ -37,6 +39,8 @@ public extension VASTAdSession {
         /// this break sits in its content. Unsupplied values report `-1`, which
         /// is honest and also often unbiddable; see `VASTMacroValues`.
         var macroValues: VASTMacroValues { get }
+        /// Rendition ranking and startup fallback for each linear creative.
+        var mediaSelectionPolicy: VASTMediaSelectionPolicy { get }
     }
 
     /// Who provides the skip control.
@@ -130,6 +134,7 @@ public extension VASTAdSession {
         public var transport: (any iVASTBeaconTransport)?
         public var loader: (any iVASTResourceLoader)?
         public var macroValues: VASTMacroValues
+        public var mediaSelectionPolicy = VASTMediaSelectionPolicy()
 
         /// Defaults are the compliant ones: the SDK draws the skip control and
         /// the ad surface is clickable, so a host that configures nothing still
@@ -161,6 +166,13 @@ public extension VASTAdSession {
             self.loader = loader
             self.macroValues = macroValues
         }
+
+        /// Returns a copy with a different rendition and startup fallback policy.
+        public func withMediaSelectionPolicy(_ policy: VASTMediaSelectionPolicy) -> Self {
+            var copy = self
+            copy.mediaSelectionPolicy = policy
+            return copy
+        }
     }
 }
 
@@ -171,6 +183,8 @@ public extension VASTAdSession {
 /// touch. These are exactly that: a budget with a sensible value, values only
 /// some hosts can supply at all, and a window most hosts do not have.
 public extension VASTAdSession.iConfiguration {
+
+    var mediaSelectionPolicy: VASTMediaSelectionPolicy { .init() }
 
     /// Ten seconds for a whole response, however many Wrappers it takes.
     var resolutionTimeout: TimeInterval { 10 }

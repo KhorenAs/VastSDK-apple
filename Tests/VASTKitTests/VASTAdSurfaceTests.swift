@@ -139,6 +139,23 @@ final class VASTAdSurfaceTests: XCTestCase {
         XCTAssertTrue(spy.skipReasons.isEmpty)
     }
 
+    #if os(tvOS)
+    func testFocusPaddingCountsForANonemptyCustomLabel() {
+        let session = makeSession()
+        let spy = DelegateSpy()
+        session.delegate = spy
+        playing(session)
+        render(
+            VASTAdSurface(session: session).vastSkipButton { _ in
+                Color.white.frame(width: 32, height: 24)
+            },
+            size: CGSize(width: 640, height: 360)
+        )
+        XCTAssertEqual(session.surfacePresence.skipControlIsUsable, true)
+        XCTAssertTrue(spy.skipReasons.isEmpty)
+    }
+    #endif
+
     /// Not drawn yet is not the same as too small. Reporting the two alike is
     /// what produced a false alarm against a host doing nothing wrong.
     func testAnUndrawnControlIsNotDiagnosed() {

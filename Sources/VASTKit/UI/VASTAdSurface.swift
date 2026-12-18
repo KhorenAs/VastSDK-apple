@@ -197,22 +197,41 @@ public struct VASTAdSurface: View {
 
     @ViewBuilder
     private func skipControl<V: View>(@ViewBuilder _ label: () -> V) -> some View {
-        let button = Button(action: { if session.canSkip { try? session.skip() } }, label: label)
+        #if os(tvOS)
+        // The focus style gives even an empty label a full-sized button.
+        // Count the styled hit area only when the host drew a label inside it.
+        Button(action: { if session.canSkip { try? session.skip() } }) {
+            label().anchorPreference(key: SkipLabelBounds.self, value: .bounds) { $0 }
+        }
+        .disabled(!session.canSkip)
+        .backgroundPreferenceValue(SkipLabelBounds.self) { bounds in
+            GeometryReader { proxy in
+                let hasLabel = bounds.map { !proxy[$0].isEmpty } ?? false
+                let size = hasLabel ? proxy.size : .zero
+                Color.clear
+                    .onAppear { session.noteSkipControl(size: size) }
+                    .onChange(of: size) { session.noteSkipControl(size: $0) }
+            }
+        }
+        #else
+        Button(action: { if session.canSkip { try? session.skip() } }, label: label)
             .disabled(!session.canSkip)
             .measuredAsSkipControl(of: session)
-
-        // tvOS keeps the platform button style: it is what draws the focus state,
-        // and a host's label rarely draws one itself. Elsewhere `.plain` leaves
-        // the host's look alone, which is the point of supplying one.
-        #if os(tvOS)
-        button
-        #else
-        button.buttonStyle(.plain)
+            .buttonStyle(.plain)
         #endif
     }
 }
 
 // MARK: - Measurement
+
+#if os(tvOS)
+private struct SkipLabelBounds: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+#endif
 
 private extension View {
 

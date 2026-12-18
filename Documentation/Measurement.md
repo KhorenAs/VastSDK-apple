@@ -77,6 +77,16 @@ Each context has a fresh `playbackID`, even for repeated VAST ad IDs. Capture
 the context in callbacks. Its weak reference expires when the run ends. Use
 `context.surface` at begin, then follow `updateSurface` for replacements.
 
+### Media preparation in 2.1.0
+
+The session chooses a rendition using the registered player layer or view.
+Each creative gets a single measurement context across all
+[preparation attempts](../README.md#media-quality-and-startup-fallback).
+Only the item that becomes ready triggers `loaded`. At that point the
+selection is final, even before the first frame. If every URL fails to
+prepare, the session reports one creative failure and finishes the context
+without an impression. A substitute ad starts its own context.
+
 ### Event order
 
 The adapter receives `recordPlayback` once per observed transition regardless
@@ -146,5 +156,5 @@ Only the chosen group's URLs fire. No frame means no viewability result.
 | Exhaustive `NotExecutedReason` switches | Handle `.rejected` explicitly. The legacy `.notExecuted` value aliases `.resourceNotSupported` (2). |
 
 The updated public enum cases can break exhaustive switches at compile time.
-Version 2.0.0 includes these source changes. Update the SwiftPM dependency
-to `from: "2.0.0"` after adapting the affected call sites.
+These source changes first shipped in 2.0.0. After adapting the affected call
+sites, set the SwiftPM dependency to `from: "2.1.0"`.

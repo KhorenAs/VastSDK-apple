@@ -5,8 +5,8 @@ blocks the road rather than by how hard it is. Every item names where it lives,
 and the ones already closed are struck through with the commit that closed them —
 a list that only grows is a list nobody reads twice.
 
-State: `swift test` passes 294 tests with no warnings, and CI builds `VASTKit`
-for iOS, tvOS and macOS plus all three demos on every platform they claim.
+CI runs `swift test` on macOS and builds `VASTKit` for iOS, tvOS and macOS
+plus all three demos on their supported platforms.
 
 ## Blockers
 
@@ -31,10 +31,11 @@ beacon — and a retry keeps the time it was first recorded, so it still ages ou
 Before that, a tracker that never answers, which is what an ad blocker makes of
 every tracker it knows, had the whole backlog sent again with every new beacon.
 
-**4. ~~No privacy manifest.~~** `PrivacyInfo.xcprivacy` states what the SDK does
-with data — nothing of its own — and names the line to watch: the moment an
-identifier is supplied, `NSPrivacyTracking` becomes true and the ad server's
-hosts get listed under `NSPrivacyTrackingDomains`.
+**4. ~~No privacy manifest.~~** VASTKit packages `PrivacyInfo.xcprivacy`.
+Version 2.1.0 declares `NSPrivacyAccessedAPICategorySystemBootTime` under
+reason `35F9.1` for elapsed playback time and stall detection. The SDK
+reads no advertising identifier on its own. Review the host app's privacy
+declarations if you supply identifiers or integrate a measurement provider.
 
 ## Blockers only for programmatic demand
 

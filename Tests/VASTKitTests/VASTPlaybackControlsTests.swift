@@ -63,6 +63,14 @@ final class VASTPlaybackControlsCoordinatorTests: XCTestCase {
         XCTAssertEqual(controls.controlsStyle, .floating)
         #else
         controls.requiresLinearPlayback = false
+        // The default speed list can be empty on tvOS. Exercise a host-defined menu.
+        if #available(iOS 16.0, tvOS 16.0, *) {
+            controls.speeds = [
+                AVPlaybackSpeed(rate: 1, localizedName: "Normal"),
+                AVPlaybackSpeed(rate: 2, localizedName: "Fast")
+            ]
+            XCTAssertEqual(controls.speeds.map(\.rate), [1, 2])
+        }
         coordinator.adBreakDidBegin(pictureInPicture: .allowed)
         XCTAssertTrue(controls.requiresLinearPlayback, "the creative can be scrubbed past")
         // Guarded because the test target compiles for iOS and tvOS too, where
@@ -73,7 +81,7 @@ final class VASTPlaybackControlsCoordinatorTests: XCTestCase {
         coordinator.adBreakDidEnd()
         XCTAssertFalse(controls.requiresLinearPlayback)
         if #available(iOS 16.0, tvOS 16.0, *) {
-            XCTAssertFalse(controls.speeds.isEmpty, "the host's speed menu is gone for good")
+            XCTAssertEqual(controls.speeds.map(\.rate), [1, 2], "the host's speed menu was lost")
         }
         #endif
     }
